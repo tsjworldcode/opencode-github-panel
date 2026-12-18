@@ -209,11 +209,21 @@ function messageBox(icon: IconName, message: string, extra: UiNode[] = []): UiNo
 
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
+  const Sessions = ctx.GetService("Sessions")
+  const Layout = ctx.GetService("Layout")
   const redraw = ctx.CreateSignal()
   const states = new Map<string, State>()
+  let sidebarVersion = 0
+
+  // 左侧会话栏入口没有 sessionId 参数，跟随当前路由会话重建。
+  Sessions.RoutedChanged.Connect(() => {
+    sidebarVersion++
+    redraw.Fire()
+  })
 
   function bump(state: State) {
     state.version++
+    sidebarVersion++
     redraw.Fire()
   }
 
@@ -396,12 +406,16 @@ export default plugin.defineWindow((ctx) => {
     void loadDiff(state, entry, key)
   }
 
-  function stateFor(props: PanelProps): State {
-    const existing = states.get(props.sessionId)
-    if (existing && existing.directory === props.directory) return existing
-    const created = createState(props.sessionId, props.directory)
-    states.set(props.sessionId, created)
+  function stateForSession(sessionId: string, directory: string): State {
+    const existing = states.get(sessionId)
+    if (existing && existing.directory === directory) return existing
+    const created = createState(sessionId, directory)
+    states.set(sessionId, created)
     return created
+  }
+
+  function stateFor(props: PanelProps): State {
+    return stateForSession(props.sessionId, props.directory)
   }
 
   function ensureStarted(state: State) {
@@ -873,6 +887,85 @@ export default plugin.defineWindow((ctx) => {
     return ui.col({ w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 2 }, nodes)
   }
 
+  function buildSidebar(view: View): UiNode {
+    const routed = Sessions.Routed()
+    if (!routed || !routed.directory) {
+      return ui.box({ w: "full", px: 8, py: 2 }, [
+        ui.row({ w: "full", px: 8, py: 6, gap: 8, align: "center" }, [
+          ui.icon("github", { size: 15, color: "text-weaker" }),
+          ui.col({ grow: 1, gap: 0 }, [
+            ui.text("Git", { size: 12, weight: "semibold", color: "text-weak", truncate: true, wrap: false }),
+            ui.text("打开会话后显示仓库信息", { size: 10, color: "text-weaker", truncate: true, wrap: false }),
+          ]),
+        ]),
+      ])
+    }
+    const state = stateForSession(routed.id, routed.directory)
+    ensureStarted(state)
+    const overview = state.overview
+    const branch = overview?.branch ?? undefined
+    const fileCount = overview?.files?.length ?? 0
+    let detail = "点击打开 Git 面板"
+    let detailColor: Color = "text-weaker"
+    if (state.error && !overview) {
+      detail = "Git 读取失败"
+      detailColor = "status-danger"
+    } else if (overview === undefined) {
+      detail = state.loading ? "读取 Git 信息…" : "点击打开 Git 面板"
+    } else if (overview === null) {
+      detail = "非 Git 仓库"
+    } else {
+      const bits = [fileCount > 0 ? `${fileCount} 项变更` : "工作区干净"]
+      if (overview.ahead > 0) bits.push(`↑${overview.ahead}`)
+      if (overview.behind > 0) bits.push(`↓${overview.behind}`)
+      if (overview.stashes > 0) bits.push(`stash ${overview.stashes}`)
+      detail = bits.join(" · ")
+    }
+    const children: UiNode[] = [
+      ui.icon("github", { size: 15, color: overview ? "text-base" : "text-weaker" }),
+      ui.col({ grow: 1, shrink: true, gap: 1 }, [
+        ui.row({ w: "full", gap: 6, align: "center" }, [
+          ui.text("Git", { size: 12, weight: "semibold", color: "text-base" }),
+          ...(branch
+            ? [
+                ui.text(branch, {
+                  key: "branch",
+                  size: 11,
+                  mono: true,
+                  color: "text-weak",
+                  grow: 1,
+                  shrink: true,
+                  truncate: true,
+                  wrap: false,
+                }) as UiNode,
+              ]
+            : []),
+        ]),
+        ui.text(detail, { key: "detail", size: 10, color: detailColor, truncate: true, wrap: false }),
+      ]),
+    ]
+    if (overview && fileCount > 0) {
+      children.push(ui.badge({ key: "files", text: String(fileCount), variant: "accent", mono: true }))
+    }
+    return ui.box({ w: "full", px: 8, py: 2 }, [
+      ui.row(
+        {
+          w: "full",
+          px: 8,
+          py: 6,
+          gap: 8,
+          align: "center",
+          radius: 6,
+          hover: "surface-hover",
+          onPress: view.Handler(() => {
+            Layout.OpenPanel("main", { sessionId: routed.id })
+          }),
+        },
+        children,
+      ),
+    ])
+  }
+
   function buildPanel(view: View, state: State, props: PanelProps): UiNode {
     const overviewLoaded = state.overview !== undefined
     const children: UiNode[] = [buildHeader(view, state)]
@@ -927,5 +1020,13 @@ export default plugin.defineWindow((ctx) => {
       ensureStarted(state)
       return view.Memo("git-panel", `${state.version}`, () => buildPanel(view, state, props))
     },
+  })
+
+  // 左侧会话栏的紧凑 Git 入口：显示当前分支与工作区摘要，点击打开右侧完整 Git 面板。
+  ctx.AddSlot({
+    id: "git-sidebar",
+    at: "sidebar.section",
+    order: 80,
+    render: (view) => view.Memo("git-sidebar", `${sidebarVersion}`, () => buildSidebar(view)),
   })
 })

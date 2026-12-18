@@ -11,6 +11,8 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
 - **History**: topo-ordered commit list with lane graph, refs, author/time and expandable commit details (files/body);
   scopes: current branch, local, or all.
 - **Branches**: current, local and remote branches with upstream, ahead/behind, last commit and worktree marker.
+- **Left sidebar entry**: a compact Git row in the session sidebar shows the routed session's branch and working-tree
+  summary (changed files, ahead/behind, stash count); clicking it opens the full Git panel on the right.
 
 The GitHub issue/PR tools from the server part remain unchanged. Install the fork with:
 
