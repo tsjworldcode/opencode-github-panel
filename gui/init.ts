@@ -235,7 +235,12 @@ export default plugin.defineWindow((ctx) => {
             : response.error || response.text || `RPC ${method} 失败 (HTTP ${response.status})`
       throw new Error(detail)
     }
-    return response.json as T
+    // OpenCode's HTTP RPC endpoint wraps the method result in `{ "output": ... }`.
+    const raw = response.json as { output?: T } | T | undefined
+    if (raw !== null && typeof raw === "object" && "output" in raw) {
+      return (raw as { output: T }).output
+    }
+    return raw as T
   }
 
   async function refresh(state: State, initial = false) {
@@ -414,7 +419,7 @@ export default plugin.defineWindow((ctx) => {
       title = "非 Git 仓库"
       subtitle = state.directory
     } else if (overview) {
-      title = overview.name
+      title = overview.name || "Git"
       const parts: string[] = []
       if (overview.branch) parts.push(overview.branch)
       else if (overview.head) parts.push("游离 HEAD")
