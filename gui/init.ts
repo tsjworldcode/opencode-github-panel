@@ -213,17 +213,17 @@ export default plugin.defineWindow((ctx) => {
   const Layout = ctx.GetService("Layout")
   const redraw = ctx.CreateSignal()
   const states = new Map<string, State>()
-  let sidebarVersion = 0
+  let chromeVersion = 0
 
   // 左侧会话栏入口没有 sessionId 参数，跟随当前路由会话重建。
   Sessions.RoutedChanged.Connect(() => {
-    sidebarVersion++
+    chromeVersion++
     redraw.Fire()
   })
 
   function bump(state: State) {
     state.version++
-    sidebarVersion++
+    chromeVersion++
     redraw.Fire()
   }
 
@@ -966,6 +966,41 @@ export default plugin.defineWindow((ctx) => {
     ])
   }
 
+  function buildHeaderChip(view: View, props: SessionHeaderSlotProps): UiNode | null {
+    const sessionId = props.sessionId
+    const directory = props.directory
+    if (!sessionId || !directory) return null
+    const state = stateForSession(sessionId, directory)
+    ensureStarted(state)
+    const overview = state.overview
+    const branch = overview?.branch ?? undefined
+    const fileCount = overview?.files?.length ?? 0
+    const clipped = branch && branch.length > 18 ? `${branch.slice(0, 17)}…` : branch
+    const label =
+      overview === undefined
+        ? state.loading
+          ? "Git…"
+          : "Git"
+        : overview === null
+          ? "非 Git 仓库"
+          : `${clipped ?? "游离 HEAD"}${fileCount > 0 ? ` · ${fileCount} 项变更` : ""}`
+    const help =
+      overview && overview.files
+        ? `${overview.name} · ${overview.branch ?? "游离 HEAD"} · ${fileCount > 0 ? `${fileCount} 项变更` : "工作区干净"}`
+        : "打开 Git 面板"
+    return ui.button({
+      key: "git",
+      text: label,
+      icon: "branch",
+      size: "small",
+      variant: "ghost",
+      help,
+      onPress: view.Handler(() => {
+        Layout.OpenPanel("main", { sessionId })
+      }),
+    })
+  }
+
   function buildPanel(view: View, state: State, props: PanelProps): UiNode {
     const overviewLoaded = state.overview !== undefined
     const children: UiNode[] = [buildHeader(view, state)]
@@ -996,7 +1031,7 @@ export default plugin.defineWindow((ctx) => {
     id: "git.open",
     title: "Git：打开 Git 面板",
     run: () => {
-      ctx.GetService("Layout").TogglePanel("main")
+      Layout.TogglePanel("main")
     },
   })
 
@@ -1027,6 +1062,19 @@ export default plugin.defineWindow((ctx) => {
     id: "git-sidebar",
     at: "sidebar.section",
     order: 80,
-    render: (view) => view.Memo("git-sidebar", `${sidebarVersion}`, () => buildSidebar(view)),
+    render: (view) => view.Memo("git-sidebar", `${chromeVersion}`, () => buildSidebar(view)),
+  })
+
+  // 会话头部（左侧主区域标题栏右侧动作区）的紧凑 Git 入口：左侧导航栏收起时也能看到。
+  ctx.AddSlot({
+    id: "git-header",
+    at: "session.header",
+    order: 30,
+    render: (view, props) =>
+      view.Memo(
+        "git-header",
+        `${chromeVersion}:${props.sessionId ?? ""}:${props.directory ?? ""}`,
+        () => buildHeaderChip(view, props),
+      ),
   })
 })
