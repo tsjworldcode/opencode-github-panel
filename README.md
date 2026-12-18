@@ -2,6 +2,24 @@
 
 A Git and GitHub side panel for OpenCode Desktop, in the spirit of GitLens.
 
+## OpenCode Desktop V2 fork (lite GUI)
+
+This fork keeps the original server part and adds a Psychoscript GUI plugin in `gui/` (`gui/plugin.toml`), because
+OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V2 GUI is read-only for now:
+
+- **Changes**: grouped conflicted, staged and unstaged files with inline unified diff previews.
+- **History**: topo-ordered commit list with lane graph, refs, author/time and expandable commit details (files/body);
+  scopes: current branch, local, or all.
+- **Branches**: current, local and remote branches with upstream, ahead/behind, last commit and worktree marker.
+
+The GitHub issue/PR tools from the server part remain unchanged. Install the fork with:
+
+```sh
+opencode plugin add github:tsjworldcode/opencode-github-panel
+```
+
+The legacy SolidJS GUI source under `src/` and `dist/gui-experimental.cjs` is kept for reference and V1 builds only.
+
 The panel has a top bar for the repository (name, the four tabs, an inbox bell with the unread count, and a menu with
 fetch, workflow runs and open on GitHub). Branch details appear only on the two local tabs.
 

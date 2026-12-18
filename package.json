@@ -1,6 +1,6 @@
 {
   "name": "opencode-github-panel",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Git and GitHub for OpenCode Desktop: commit graph, branches, pull requests, reviews, CI, issues, triage and agent tools with an approval queue",
   "keywords": [
     "opencode",
@@ -26,12 +26,13 @@
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
     "!src/**/*.test.ts",
     "dist",
+    "gui",
     "README.md",
     "LICENSE"
   ],
@@ -39,12 +40,14 @@
     "build": "vite build",
     "dev": "vite build --watch",
     "typecheck": "tsgo --noEmit",
+    "typecheck:gui": "tsgo --noEmit -p gui/tsconfig.json",
     "test": "bun test",
-    "prepublishOnly": "bun run typecheck && bun test && bun run build"
+    "prepublishOnly": "bun run typecheck && bun run typecheck:gui && bun test && bun run build"
   },
   "devDependencies": {
     "@hona/strobe": "0.7.0",
     "@opencode/plugin": "2.2.0",
+    "@opencode/plugin-v2": "npm:@opencode/plugin@2.6.4",
     "@tanstack/query-core": "^5.105.0",
     "@types/bun": "^1.4.4",
     "@types/node": "^26.6.5",

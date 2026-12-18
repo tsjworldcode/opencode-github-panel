@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin-v2/gui-experimental/plugin.schema.json
+id = "github-panel"
+name = "GitHub Panel (V2 Lite)"
+version = "0.3.0"
+contract = "1.22"
+entry = "init.ts"
+description = "View Git commit history, branches, and working tree changes in OpenCode Desktop V2."
+capabilities = ["server-rpc"]
