@@ -33,6 +33,24 @@ The V2 GUI requests `capabilities = ["server-write"]` and one persistent store `
 approval/enable prompt after the first install or when the plugin updates. V1 users can keep the original upstream
 project. The GitHub Agent tools from the server part remain unchanged and work with the same `github_panel` tools.
 
+## Versioning & releases
+
+- Version lives in `package.json`, `gui/plugin.toml` and the `current version **x.y.z**` line at the top of this
+  README. SemVer: features → minor, fixes/docs → patch.
+- Every feature or fix merged to `main` also ships an annotated tag `vX.Y.Z` and a published GitHub Release
+  (see [Releases](https://github.com/tsjworldcode/opencode-github-panel/releases)); pushing a commit alone is not enough.
+- After committing code changes on a clean `main`, one command bumps all three version locations, runs TypeScript
+  checks, commits, pushes the commit and tag, creates the Release and verifies it:
+
+  ```sh
+  node scripts/release.mjs patch --notes ../release-notes.md
+  # minor / major / explicit X.Y.Z also supported; --dry-run previews; --title "..." overrides the release title
+  ```
+
+  Release notes should include the change summary, install command, upgrade notes (manifest/store/permission changes)
+  and verification results. Changing `gui/plugin.toml` version/capability triggers the plugin approval prompt on
+  OpenCode Desktop.
+
 ## OpenCode Desktop V2 fork features
 
 The V2 GUI covers the daily Git and GitHub workflow:
