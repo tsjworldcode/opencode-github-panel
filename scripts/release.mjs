@@ -89,8 +89,13 @@ const readme = fs.readFileSync(readmePath, "utf8")
 if (!readme.includes(`current version **${current}**`)) {
   fail(`README.md 未找到版本标记 \`current version **${current}**\`，请先同步 README 当前版本行`)
 }
+// 本仓库同时配置了 origin(自有 fork) 与 upstream 两个 remote，gh 默认可能指向 upstream；显式从 package.json 解析自有仓库。
+const repoUrl = typeof pkg.repository === "string" ? pkg.repository : (pkg.repository?.url ?? "")
+const repoMatch = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(repoUrl)
+if (!repoMatch) fail(`package.json repository.url 无法解析出 GitHub 仓库：${repoUrl || "(缺失)"}`)
+const repo = `${repoMatch[1]}/${repoMatch[2]}`
 if (dryRun) {
-  console.log(`release: dry-run ${current} -> ${next} (${tag})`)
+  console.log(`release: dry-run ${current} -> ${next} (${tag}) on ${repo}`)
   console.log("  将更新：package.json、gui/plugin.toml、README.md")
   console.log("  将执行：typecheck → git commit → git tag -a → git push main/tag → gh release create")
   process.exit(0)
@@ -148,12 +153,16 @@ if (!notesFile) {
 }
 
 try {
-  run("gh", ["release", "create", tag, "--title", releaseTitle, "--notes-file", notesFile])
-  const info = execFileSync("gh", ["release", "view", tag, "--json", "tagName,url,isDraft,isLatest"], {
+  run("gh", ["release", "create", tag, "--repo", repo, "--title", releaseTitle, "--notes-file", notesFile])
+  const info = execFileSync("gh", ["release", "view", tag, "--repo", repo, "--json", "tagName,url,isDraft,isLatest"], {
     cwd: root,
     encoding: "utf8",
   })
   console.log(`release: 完成 → ${info.trim()}`)
+} catch (error) {
+  console.error(`release: 提交与 tag ${tag} 已推送到 origin，但创建 GitHub Release 失败。修复后执行：`)
+  console.error(`  gh release create ${tag} --repo ${repo} --title "${releaseTitle}" --notes-file <notes.md>`)
+  throw error
 } finally {
   if (tempNotes) fs.rmSync(tempNotes, { force: true })
 }
