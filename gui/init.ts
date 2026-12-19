@@ -21,6 +21,7 @@ import type {
   Overview,
   Pulls,
   Ref,
+  RemoteInfo,
   RepoDefaults,
   ReviewSubmitResult,
   Reviews,
@@ -29,6 +30,8 @@ import type {
   SearchItem,
   SearchPage,
   Stash,
+  StashPreview,
+  Tag,
   Worktree,
 } from "./types"
 
@@ -39,7 +42,7 @@ const COMMIT_LIMIT = 80
 const DIFF_PREVIEW_LINES = 400
 const REFRESH_AFTER_MS = 10_000
 
-type Tab = "changes" | "history" | "branches" | "pulls" | "issues" | "agent"
+type Tab = "changes" | "history" | "branches" | "repo" | "pulls" | "issues" | "agent"
 type Scope = "current" | "local" | "all"
 type IssuesFilter = "open" | "closed" | "all"
 type Section = "conflict" | "staged" | "unstaged"
@@ -79,6 +82,7 @@ const TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "changes", label: "变更", icon: "file-document" },
   { id: "history", label: "历史", icon: "branch" },
   { id: "branches", label: "分支", icon: "branch-out" },
+  { id: "repo", label: "仓库", icon: "folder" },
 ]
 
 const GITHUB_TABS: { id: Tab; label: string; icon: IconName }[] = [
@@ -183,6 +187,57 @@ function remoteLocalName(name: string): string {
 /** 逗号（中英文）分隔的文本转去重列表：用于标签、指派人等多值输入。 */
 function splitList(value: string): string[] {
   return [...new Set(value.split(/[,，\n]+/).map((part) => part.trim()).filter(Boolean))]
+}
+
+interface PatchDisplayLine {
+  kind: "hunk" | "meta" | "add" | "del" | "ctx"
+  oldNo?: number
+  newNo?: number
+  side?: "LEFT" | "RIGHT"
+  line?: number
+  text: string
+}
+
+/** 把 unified diff 解析成可逐行点击的展示行；hunk 头与 "No newline" 作为不可点击行。 */
+function parsePatchDisplay(patch: string, max = 600): { lines: PatchDisplayLine[]; truncated: boolean } {
+  const lines: PatchDisplayLine[] = []
+  let truncated = false
+  let oldNo = 0
+  let newNo = 0
+  let inHunk = false
+  for (const raw of patch.split(/\r?\n/)) {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw)
+    if (hunk) {
+      oldNo = Number(hunk[1])
+      newNo = Number(hunk[2])
+      inHunk = true
+      lines.push({ kind: "hunk", text: raw })
+    } else if (!inHunk) {
+      continue
+    } else if (raw.startsWith("+")) {
+      lines.push({ kind: "add", newNo, side: "RIGHT", line: newNo, text: raw.slice(1) })
+      newNo++
+    } else if (raw.startsWith("-")) {
+      lines.push({ kind: "del", oldNo, side: "LEFT", line: oldNo, text: raw.slice(1) })
+      oldNo++
+    } else if (raw.startsWith(" ")) {
+      lines.push({ kind: "ctx", oldNo, newNo, side: "RIGHT", line: newNo, text: raw.slice(1) })
+      oldNo++
+      newNo++
+    } else if (raw.startsWith("\\")) {
+      lines.push({ kind: "meta", text: raw })
+    } else if (raw === "") {
+      continue
+    } else {
+      inHunk = false
+      continue
+    }
+    if (lines.length >= max) {
+      truncated = true
+      break
+    }
+  }
+  return { lines, truncated }
 }
 
 /** 解析 unified diff 的变更块，列出可评论的旧/新文件行号（GitHub 行内评论必须落在 diff hunk 内）。 */
@@ -437,6 +492,16 @@ interface State {
   worktrees?: Worktree[]
   worktreesLoading: boolean
   worktreesError?: string
+  tags?: Tag[]
+  tagsLoading: boolean
+  tagsError?: string
+  remotes?: RemoteInfo[]
+  remotesLoading: boolean
+  remotesError?: string
+  stashPreviewSelector?: string
+  stashPreview?: StashPreview
+  stashPreviewLoading?: boolean
+  stashPreviewError?: string
   outgoing?: Outgoing
   outgoingLoading: boolean
   outgoingError?: string
@@ -477,6 +542,8 @@ function createState(sessionId: string, directory: string): State {
     agentLoading: false,
     stashesLoading: false,
     worktreesLoading: false,
+    tagsLoading: false,
+    remotesLoading: false,
     outgoingLoading: false,
     branchPullsLoading: false,
     inboxLoading: false,
@@ -740,6 +807,8 @@ export default plugin.defineWindow((ctx) => {
       state.loadedAt = Date.now()
       // 未推送提交与分支关联 PR：每次刷新/操作后同步，分支 PR 由后端缓存避免频繁请求 GitHub。
       void loadOutgoing(state)
+      void loadTags(state)
+      void loadRemotes(state)
       if (githubEnabled()) void loadBranchPulls(state)
 
       const entry = state.selectedFile
@@ -1491,6 +1560,20 @@ export default plugin.defineWindow((ctx) => {
       bump(state)
       return
     }
+    await submitDraftComment(state, detail, path, line, side, text)
+  }
+
+  /** 写入一条草稿行内评论（不直接发到 GitHub）；供行号输入与点击 diff 行共用。 */
+  async function submitDraftComment(
+    state: State,
+    detail: GithubDetail,
+    path: string,
+    line: number,
+    side: "LEFT" | "RIGHT",
+    body: string,
+  ) {
+    const item = detail.item
+    if (!item?.pr) return
     await runTask(
       state,
       "reviewEdit",
@@ -1501,11 +1584,50 @@ export default plugin.defineWindow((ctx) => {
           repo: detail.repo,
           number: detail.number,
           sha: item.pr!.sha,
-          add: { path, line, side, startLine: null, body: text },
+          add: { path, line, side, startLine: null, body },
         }),
       "已加入审查草稿（尚未提交到 GitHub）",
     )
     await reloadDrafts(state, detail)
+  }
+
+  /** 在 PR 详情里直接点击某条 diff 行添加草稿评论：路径/行号/侧已由点击位置确定。 */
+  async function addDraftCommentOnLine(
+    state: State,
+    detail: GithubDetail,
+    path: string,
+    line: number,
+    side: "LEFT" | "RIGHT",
+  ) {
+    const item = detail.item
+    if (!item?.pr || state.action || state.refreshing) return
+    const body = await Dialog.PromptAsync({
+      title: `添加草稿行内评论（${path}:${line}，${side === "LEFT" ? "旧行" : "新行"}）`,
+      body: "位置已从点击的 diff 行带入；提交草稿时才会发到 GitHub",
+      placeholder: "输入评论内容（支持 Markdown / suggestion 代码块）",
+      confirmLabel: "加入草稿",
+      cancelLabel: "取消",
+    })
+    if (body === null || body === undefined) return
+    const text = body.trim()
+    if (!text) {
+      state.notice = { tone: "danger", text: "评论内容不能为空" }
+      bump(state)
+      return
+    }
+    await submitDraftComment(state, detail, path, line, side, text)
+  }
+
+  function draftCommentsAt(
+    detail: GithubDetail,
+    path: string,
+    side: "LEFT" | "RIGHT" | undefined,
+    line: number | undefined,
+  ): DraftComment[] {
+    if (!side || !line) return []
+    return (detail.drafts ?? []).flatMap((draft) =>
+      draft.comments.filter((comment) => comment.path === path && comment.line === line && comment.side === side),
+    )
   }
 
   async function editDraftSummaryAction(state: State, detail: GithubDetail, draft: DraftReview) {
@@ -2682,6 +2804,256 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  async function loadTags(state: State) {
+    if (state.tagsLoading) return
+    state.tagsLoading = true
+    state.tagsError = undefined
+    bump(state)
+    try {
+      state.tags = (await call<Tag[]>(state, "tags", { cwd: state.cwd || state.directory })) ?? []
+    } catch (error) {
+      state.tagsError = errorMessage(error)
+    } finally {
+      state.tagsLoading = false
+      bump(state)
+    }
+  }
+
+  async function loadRemotes(state: State) {
+    if (state.remotesLoading) return
+    state.remotesLoading = true
+    state.remotesError = undefined
+    bump(state)
+    try {
+      state.remotes = (await call<RemoteInfo[]>(state, "remotes", { cwd: state.cwd || state.directory })) ?? []
+    } catch (error) {
+      state.remotesError = errorMessage(error)
+    } finally {
+      state.remotesLoading = false
+      bump(state)
+    }
+  }
+
+  async function toggleStashPreview(state: State, stash: Stash) {
+    if (state.stashPreviewLoading) return
+    if (state.stashPreviewSelector === stash.selector) {
+      state.stashPreviewSelector = undefined
+      state.stashPreview = undefined
+      state.stashPreviewError = undefined
+      bump(state)
+      return
+    }
+    state.stashPreviewSelector = stash.selector
+    state.stashPreview = undefined
+    state.stashPreviewError = undefined
+    state.stashPreviewLoading = true
+    bump(state)
+    try {
+      state.stashPreview = await call<StashPreview>(state, "stashShow", {
+        cwd: state.cwd || state.directory,
+        selector: stash.selector,
+      })
+    } catch (error) {
+      state.stashPreviewError = errorMessage(error)
+    } finally {
+      state.stashPreviewLoading = false
+      bump(state)
+    }
+  }
+
+  async function createTagAction(state: State) {
+    if (state.action || state.refreshing) return
+    const name = await Dialog.PromptAsync({
+      title: "新建标签",
+      body: "标签名，例如 v1.0.0",
+      placeholder: "v1.0.0",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (name === null || name === undefined) return
+    const tag = name.trim()
+    if (!tag) {
+      state.notice = { tone: "danger", text: "标签名不能为空" }
+      bump(state)
+      return
+    }
+    const target = await Dialog.PromptAsync({
+      title: `标签 ${tag} 的目标`,
+      body: "提交 hash、分支名或 HEAD；留空使用当前 HEAD",
+      initial: "HEAD",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (target === null || target === undefined) return
+    const message = await Dialog.PromptAsync({
+      title: `标签 ${tag} 的说明（可选）`,
+      body: "留空创建轻量标签；填写说明创建附注标签（git tag -a -m）",
+      placeholder: "例如 Release 1.0.0",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (message === null || message === undefined) return
+    const ref = target.trim() || null
+    const note = message.trim() || null
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `创建标签 ${tag}？`,
+      body: `目标：${ref ?? "HEAD"}\n类型：${note ? `附注标签（${note}）` : "轻量标签"}`,
+      confirmLabel: "创建标签",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const ok = await runTask(
+      state,
+      "tagCreate",
+      `创建标签 ${tag}`,
+      () => call<unknown>(state, "tagCreate", { cwd: state.cwd || state.directory, name: tag, target: ref, message: note }),
+      `已创建标签 ${tag}`,
+    )
+    if (ok) await loadTags(state)
+  }
+
+  async function deleteTagAction(state: State, tag: Tag) {
+    if (state.action || state.refreshing) return
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `删除标签 ${tag.name}？`,
+      body: `仅删除本地标签（目标提交 ${tag.target.slice(0, 7)}）；不会删除远端同名标签。`,
+      confirmLabel: "删除标签",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!confirmed) return
+    const ok = await runTask(
+      state,
+      "tagDelete",
+      `删除标签 ${tag.name}`,
+      () => call<unknown>(state, "tagDelete", { cwd: state.cwd || state.directory, name: tag.name }),
+      `已删除标签 ${tag.name}`,
+    )
+    if (ok) await loadTags(state)
+  }
+
+  async function pushTagAction(state: State, tag: Tag | null) {
+    if (state.action || state.refreshing) return
+    const count = state.tags?.length ?? 0
+    if (!tag && count === 0) return
+    const remoteName = state.overview?.remote?.name ?? "origin"
+    const confirmed = await Dialog.ConfirmAsync({
+      title: tag ? `推送标签 ${tag.name} 到远端？` : `推送全部 ${count} 个标签到远端？`,
+      body: `将推送到远端仓库（${remoteName}）：git push ${remoteName} ${tag ? `refs/tags/${tag.name}` : "--tags"}`,
+      confirmLabel: "推送",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    await runTask(
+      state,
+      "tagPush",
+      tag ? `推送标签 ${tag.name}` : "推送全部标签",
+      () => call<unknown>(state, "tagPush", { cwd: state.cwd || state.directory, name: tag ? tag.name : null }),
+      tag ? `已推送标签 ${tag.name}` : "已推送全部标签",
+    )
+  }
+
+  async function addRemoteAction(state: State) {
+    if (state.action || state.refreshing) return
+    const name = await Dialog.PromptAsync({
+      title: "添加远程仓库",
+      body: "远程名称，例如 origin 或 upstream",
+      placeholder: "origin",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (name === null || name === undefined) return
+    const remoteName = name.trim()
+    if (!remoteName) {
+      state.notice = { tone: "danger", text: "远程名称不能为空" }
+      bump(state)
+      return
+    }
+    const url = await Dialog.PromptAsync({
+      title: `远程 ${remoteName} 的地址`,
+      body: "支持 https:// 或 git@github.com:owner/repo.git",
+      placeholder: "https://github.com/owner/repo.git",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (url === null || url === undefined) return
+    const remoteUrl = url.trim()
+    if (!remoteUrl) {
+      state.notice = { tone: "danger", text: "远程地址不能为空" }
+      bump(state)
+      return
+    }
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `添加远程 ${remoteName}？`,
+      body: `地址：${remoteUrl}\n（git remote add ${remoteName} <url>）`,
+      confirmLabel: "添加远程",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      "remoteAdd",
+      `添加远程 ${remoteName}`,
+      (cwd) => call<unknown>(state, "remoteAdd", { cwd, name: remoteName, url: remoteUrl }),
+      `已添加远程 ${remoteName}`,
+    )
+    if (ok) await loadRemotes(state)
+  }
+
+  async function editRemoteAction(state: State, remote: RemoteInfo) {
+    if (state.action || state.refreshing) return
+    const url = await Dialog.PromptAsync({
+      title: `修改远程 ${remote.name} 地址`,
+      body: "修改 fetch 地址（git remote set-url）",
+      initial: remote.url,
+      placeholder: "https://github.com/owner/repo.git",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (url === null || url === undefined) return
+    const trimmed = url.trim()
+    if (!trimmed) {
+      state.notice = { tone: "danger", text: "远程地址不能为空" }
+      bump(state)
+      return
+    }
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `修改远程 ${remote.name} 地址？`,
+      body: `${remote.url}\n→ ${trimmed}`,
+      confirmLabel: "保存地址",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      "remoteSetUrl",
+      `修改远程 ${remote.name}`,
+      (cwd) => call<unknown>(state, "remoteSetUrl", { cwd, name: remote.name, url: trimmed }),
+      `已修改远程 ${remote.name} 地址`,
+    )
+    if (ok) await loadRemotes(state)
+  }
+
+  async function removeRemoteAction(state: State, remote: RemoteInfo) {
+    if (state.action || state.refreshing) return
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `移除远程 ${remote.name}？`,
+      body: `将执行 git remote remove ${remote.name}：删除本地远程配置和相关远程跟踪分支配置，不会删除远端服务器上的仓库。`,
+      confirmLabel: "移除远程",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      "remoteRemove",
+      `移除远程 ${remote.name}`,
+      (cwd) => call<unknown>(state, "remoteRemove", { cwd, name: remote.name }),
+      `已移除远程 ${remote.name}`,
+    )
+    if (ok) await loadRemotes(state)
+  }
+
   async function loadStashes(state: State) {
     if (state.stashesLoading) return
     state.stashesLoading = true
@@ -2707,7 +3079,14 @@ export default plugin.defineWindow((ctx) => {
       (cwd) => call<unknown>(state, "stashPop", { cwd, selector }),
       `已恢复 ${selector}`,
     )
-    if (ok) await loadStashes(state)
+    if (ok) {
+      if (state.stashPreviewSelector === selector) {
+        state.stashPreviewSelector = undefined
+        state.stashPreview = undefined
+        state.stashPreviewError = undefined
+      }
+      await loadStashes(state)
+    }
   }
 
   async function dropStashAction(state: State, stash: Stash) {
@@ -2727,7 +3106,14 @@ export default plugin.defineWindow((ctx) => {
       (cwd) => call<unknown>(state, "stashDrop", { cwd, selector: stash.selector }),
       `已删除 ${stash.selector}`,
     )
-    if (ok) await loadStashes(state)
+    if (ok) {
+      if (state.stashPreviewSelector === stash.selector) {
+        state.stashPreviewSelector = undefined
+        state.stashPreview = undefined
+        state.stashPreviewError = undefined
+      }
+      await loadStashes(state)
+    }
   }
 
   async function loadWorktrees(state: State) {
@@ -3116,6 +3502,10 @@ export default plugin.defineWindow((ctx) => {
           state.inboxOpen = false
           bump(state)
           if (next === "changes" || next === "history") void loadOutgoing(state)
+          if (next === "repo") {
+            void loadTags(state)
+            void loadRemotes(state)
+          }
           if (next === "branches") {
             void loadOutgoing(state)
             void loadBranchPulls(state)
@@ -3351,6 +3741,18 @@ export default plugin.defineWindow((ctx) => {
           ui.text(stash.message || "(无说明)", { size: 11, color: "text-base", grow: 1, shrink: true, truncate: true, wrap: false }),
           ui.text(relativeIso(stash.date), { size: 10, color: "text-weaker" }),
           ui.button({
+            key: `stash-preview:${stash.selector}`,
+            text: state.stashPreviewSelector === stash.selector ? "收起" : "预览",
+            icon: state.stashPreviewSelector === stash.selector ? "collapse" : "expand",
+            size: "small",
+            variant: "ghost",
+            help: "查看该 stash 的文件统计和差异（git stash show）",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void toggleStashPreview(state, stash)
+            }),
+          }),
+          ui.button({
             key: `stash-pop:${stash.selector}`,
             text: "恢复",
             icon: "expand",
@@ -3375,6 +3777,63 @@ export default plugin.defineWindow((ctx) => {
           }),
         ]),
       )
+      if (state.stashPreviewSelector === stash.selector) {
+        children.push(
+          ui.col({ key: `stash-preview:${stash.selector}`, w: "full", gap: 3, px: 8, pb: 6, pt: 2 }, [
+            ...(state.stashPreviewLoading
+              ? [
+                  ui.row({ w: "full", gap: 6, align: "center" }, [
+                    ui.loader({ size: 12 }),
+                    ui.text("读取 stash 内容…", { size: 11, color: "text-weak" }),
+                  ]) as UiNode,
+                ]
+              : []),
+            ...(state.stashPreviewError
+              ? [ui.text(`读取 stash 失败：${state.stashPreviewError}`, { size: 11, color: "status-danger", wrap: true }) as UiNode]
+              : []),
+            ...(state.stashPreview?.stat?.trim()
+              ? [
+                  ui.text(state.stashPreview.stat, {
+                    key: "stash-stat",
+                    size: 10,
+                    mono: true,
+                    color: "text-weak",
+                    wrap: true,
+                    selectable: true,
+                  }) as UiNode,
+                ]
+              : []),
+            ...(state.stashPreview?.patch?.trim()
+              ? [
+                  ui.box(
+                    {
+                      key: "stash-patch",
+                      w: "full",
+                      px: 8,
+                      py: 6,
+                      fill: "bg-weak",
+                      border: "border-weak",
+                      borderWidth: 1,
+                      radius: 4,
+                    },
+                    [
+                      ui.text(clipDiff(state.stashPreview.patch), {
+                        size: 10,
+                        mono: true,
+                        color: "text-base",
+                        wrap: true,
+                        selectable: true,
+                      }),
+                    ],
+                  ) as UiNode,
+                ]
+              : []),
+            ...(state.stashPreview && !state.stashPreview.patch.trim() && !state.stashPreviewLoading
+              ? [ui.text("(该 stash 没有可显示的差异)", { key: "stash-patch-empty", size: 11, color: "text-weaker" }) as UiNode]
+              : []),
+          ]),
+        )
+      }
     }
     if (stashes.length > 6) {
       children.push(ui.text(`… 其余 ${stashes.length - 6} 个 stash`, { key: "stash-more", size: 10, color: "text-weaker" }))
@@ -4233,6 +4692,274 @@ export default plugin.defineWindow((ctx) => {
     )
   }
 
+  function buildRepoTab(view: View, state: State): UiNode {
+    const overview = state.overview
+    const sections: UiNode[] = []
+    if (overview) {
+      const remote = overview.remote
+      sections.push(
+        ui.col(
+          { key: "repo-info", w: "full", gap: 4, px: 10, py: 8, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+          [
+            ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+              ui.icon("folder", { size: 14, color: "text-weak" }),
+              ui.text(overview.name || "仓库", { size: 13, weight: "semibold", color: "text-strong" }),
+              ui.badge({ text: `默认分支 ${overview.defaultBranch ?? "未知"}`, variant: "subtle", mono: true }),
+              ui.spacer({ grow: 1 }),
+              ui.button({
+                key: "repo-copy-path",
+                text: "复制路径",
+                icon: "copy",
+                size: "small",
+                variant: "ghost",
+                help: "复制仓库根目录路径",
+                onPress: view.Handler(() => {
+                  System.CopyText(overview.root)
+                  state.notice = { tone: "success", text: `已复制仓库路径：${overview.root}` }
+                  bump(state)
+                }),
+              }),
+              ...(remote
+                ? [
+                    ui.button({
+                      key: "repo-open-github",
+                      text: `${remote.owner}/${remote.repo}`,
+                      icon: "square-arrow-top-right",
+                      size: "small",
+                      variant: "ghost",
+                      help: `在浏览器打开 ${remote.web}`,
+                      onPress: view.Handler(() => {
+                        System.OpenExternal(remote.web)
+                      }),
+                    }) as UiNode,
+                  ]
+                : []),
+            ]),
+            ui.text(`路径：${overview.root}`, { size: 11, color: "text-weak", mono: true, wrap: true, selectable: true }),
+            ui.text(
+              `远程：${remote ? `${remote.name} → ${remote.web}` : "未配置 GitHub 远程"} · 当前分支：${overview.branch ?? "游离 HEAD"}${
+                overview.upstream ? ` → ${overview.upstream}` : ""
+              }`,
+              { size: 11, color: "text-weak", wrap: true },
+            ),
+          ],
+        ),
+      )
+    }
+    sections.push(buildTagsSection(view, state))
+    sections.push(buildRemotesSection(view, state))
+    return ui.col({ key: "repo-scroll", w: "full", grow: 1, scrollY: true, px: 10, py: 8, gap: 8 }, sections)
+  }
+
+  function buildTagsSection(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const tags = state.tags ?? []
+    const children: UiNode[] = [
+      ui.row({ key: "tags-header", w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.icon("archive", { size: 13, color: "text-weak" }),
+        ui.text("标签（Tags）", { size: 12, weight: "semibold", color: "text-strong" }),
+        ...(state.tags ? [ui.badge({ key: "tags-count", text: String(tags.length), variant: "subtle", mono: true }) as UiNode] : []),
+        ...(state.tagsLoading ? [ui.loader({ key: "tags-loader", size: 12 }) as UiNode] : []),
+        ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "tag-new",
+          text: "新建标签",
+          icon: "plus",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: view.Handler(() => {
+            void createTagAction(state)
+          }),
+        }),
+        ui.button({
+          key: "tags-push-all",
+          text: "推送全部",
+          icon: "cloud-upload",
+          size: "small",
+          variant: "ghost",
+          help: "推送所有本地标签到远端（git push <remote> --tags）",
+          disabled: busy || tags.length === 0,
+          onPress: view.Handler(() => {
+            void pushTagAction(state, null)
+          }),
+        }),
+        ui.iconButton({
+          key: "tags-refresh",
+          icon: "refresh",
+          label: "刷新标签",
+          help: "重新读取标签列表",
+          size: "small",
+          variant: "ghost",
+          disabled: state.tagsLoading || busy,
+          onPress: view.Handler(() => {
+            void loadTags(state)
+          }),
+        }),
+      ]),
+    ]
+    if (state.tagsError) {
+      children.push(
+        ui.box({ key: "tags-error", w: "full" }, [
+          buildGithubErrorRow(view, `读取标签失败：${state.tagsError}`, () => {
+            void loadTags(state)
+          }),
+        ]),
+      )
+    }
+    if (!state.tags && state.tagsLoading) {
+      children.push(ui.text("读取标签…", { key: "tags-loading", size: 11, color: "text-weak" }))
+    } else if (state.tags && tags.length === 0) {
+      children.push(ui.text("没有标签", { key: "tags-empty", size: 11, color: "text-weaker" }))
+    }
+    for (const tag of tags.slice(0, 30)) {
+      children.push(
+        ui.col({ key: `tag:${tag.name}`, w: "full", gap: 2, px: 8, py: 5, fill: "bg-weak", radius: 6 }, [
+          ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+            ui.badge({ text: tag.name, variant: "accent", mono: true, help: `标签 ${tag.name} → ${tag.target}` }),
+            ui.text(tag.target.slice(0, 7), { size: 10, mono: true, color: "text-weaker" }),
+            ui.text(tag.subject || "(无说明)", { size: 11, color: "text-base", grow: 1, shrink: true, truncate: true, wrap: false }),
+            ui.text(relativeIso(tag.date), { size: 10, color: "text-weaker" }),
+            ui.button({
+              key: `tag-push:${tag.name}`,
+              text: "推送",
+              icon: "cloud-upload",
+              size: "small",
+              variant: "ghost",
+              disabled: busy,
+              onPress: view.Handler(() => {
+                void pushTagAction(state, tag)
+              }),
+            }),
+            ui.button({
+              key: `tag-delete:${tag.name}`,
+              text: "删除",
+              icon: "trash",
+              size: "small",
+              variant: "ghost",
+              disabled: busy,
+              onPress: view.Handler(() => {
+                void deleteTagAction(state, tag)
+              }),
+            }),
+          ]),
+        ]),
+      )
+    }
+    if (tags.length > 30) {
+      children.push(ui.text(`… 其余 ${tags.length - 30} 个标签`, { key: "tags-more", size: 10, color: "text-weaker" }))
+    }
+    return ui.col(
+      { key: "tags-section", w: "full", gap: 4, px: 10, py: 8, fill: "bg-base", border: "border-weak", borderWidth: 1, radius: 6 },
+      children,
+    )
+  }
+
+  function buildRemotesSection(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const remotes = state.remotes ?? []
+    const children: UiNode[] = [
+      ui.row({ key: "remotes-header", w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.icon("server", { size: 13, color: "text-weak" }),
+        ui.text("远程仓库（Remotes）", { size: 12, weight: "semibold", color: "text-strong" }),
+        ...(state.remotes ? [ui.badge({ key: "remotes-count", text: String(remotes.length), variant: "subtle", mono: true }) as UiNode] : []),
+        ...(state.remotesLoading ? [ui.loader({ key: "remotes-loader", size: 12 }) as UiNode] : []),
+        ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "remote-add",
+          text: "添加远程",
+          icon: "plus",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: view.Handler(() => {
+            void addRemoteAction(state)
+          }),
+        }),
+        ui.iconButton({
+          key: "remotes-refresh",
+          icon: "refresh",
+          label: "刷新远程仓库",
+          help: "重新读取远程仓库配置",
+          size: "small",
+          variant: "ghost",
+          disabled: state.remotesLoading || busy,
+          onPress: view.Handler(() => {
+            void loadRemotes(state)
+          }),
+        }),
+      ]),
+    ]
+    if (state.remotesError) {
+      children.push(
+        ui.box({ key: "remotes-error", w: "full" }, [
+          buildGithubErrorRow(view, `读取远程仓库失败：${state.remotesError}`, () => {
+            void loadRemotes(state)
+          }),
+        ]),
+      )
+    }
+    if (!state.remotes && state.remotesLoading) {
+      children.push(ui.text("读取远程仓库…", { key: "remotes-loading", size: 11, color: "text-weak" }))
+    } else if (state.remotes && remotes.length === 0) {
+      children.push(ui.text("没有配置远程仓库", { key: "remotes-empty", size: 11, color: "text-weaker" }))
+    }
+    for (const remote of remotes) {
+      children.push(
+        ui.col({ key: `remote:${remote.name}`, w: "full", gap: 2, px: 8, py: 5, fill: "bg-weak", radius: 6 }, [
+          ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+            ui.badge({ text: remote.name, variant: "accent", mono: true }),
+            ui.text(remote.url, { size: 11, mono: true, color: "text-base", grow: 1, shrink: true, truncate: true, wrap: false, selectable: true }),
+            ...(remote.web
+              ? [
+                  ui.button({
+                    key: `remote-open:${remote.name}`,
+                    text: "打开",
+                    icon: "square-arrow-top-right",
+                    size: "small",
+                    variant: "ghost",
+                    help: `在浏览器打开 ${remote.web}`,
+                    onPress: view.Handler(() => {
+                      if (remote.web) System.OpenExternal(remote.web)
+                    }),
+                  }) as UiNode,
+                ]
+              : []),
+            ui.button({
+              key: `remote-edit:${remote.name}`,
+              text: "改地址",
+              icon: "edit",
+              size: "small",
+              variant: "ghost",
+              disabled: busy,
+              onPress: view.Handler(() => {
+                void editRemoteAction(state, remote)
+              }),
+            }),
+            ui.button({
+              key: `remote-remove:${remote.name}`,
+              text: "移除",
+              icon: "trash",
+              size: "small",
+              variant: "ghost",
+              disabled: busy,
+              onPress: view.Handler(() => {
+                void removeRemoteAction(state, remote)
+              }),
+            }),
+          ]),
+          ...(remote.pushUrl
+            ? [ui.text(`推送地址：${remote.pushUrl}`, { key: "remote-push", size: 10, mono: true, color: "text-weaker", wrap: true, selectable: true }) as UiNode]
+            : []),
+        ]),
+      )
+    }
+    return ui.col(
+      { key: "remotes-section", w: "full", gap: 4, px: 10, py: 8, fill: "bg-base", border: "border-weak", borderWidth: 1, radius: 6 },
+      children,
+    )
+  }
+
   function buildBranches(view: View, state: State): UiNode {
     const branches = state.branches
     const busy = !!state.action || state.refreshing
@@ -4547,6 +5274,112 @@ export default plugin.defineWindow((ctx) => {
           }),
         ]),
       ],
+    )
+  }
+
+  /** 可点击的 PR 文件 diff：每一行显示旧/新行号，点击即可在该位置添加草稿行内评论。 */
+  function buildPrDiffLines(state: State, detail: GithubDetail, file: ChangedFile): UiNode {
+    const display = file.patch ? parsePatchDisplay(file.patch) : null
+    const rows: UiNode[] = []
+    if (display) {
+      display.lines.forEach((line, index) => {
+        if (line.kind === "hunk") {
+          rows.push(
+            ui.text(line.text, {
+              key: `prhunk:${file.path}:${index}`,
+              size: 10,
+              mono: true,
+              color: "text-weaker",
+              wrap: true,
+              selectable: true,
+            }),
+          )
+          return
+        }
+        if (line.kind === "meta" || !line.side || !line.line) {
+          rows.push(
+            ui.text(line.text, {
+              key: `prmeta:${file.path}:${index}`,
+              size: 10,
+              mono: true,
+              color: "text-weaker",
+              wrap: true,
+            }),
+          )
+          return
+        }
+        const side = line.side
+        const lineNo = line.line
+        const hits = draftCommentsAt(detail, file.path, side, lineNo)
+        rows.push(
+          ui.row(
+            {
+              key: `prline:${file.path}:${side}:${lineNo}:${index}`,
+              w: "full",
+              gap: 6,
+              px: 4,
+              py: 1,
+              align: "center",
+              radius: 3,
+              hover: "surface-hover",
+              help: `点击在${side === "LEFT" ? "旧行" : "新行"} ${lineNo} 添加草稿行内评论`,
+              onPress: () => {
+                void addDraftCommentOnLine(state, detail, file.path, lineNo, side)
+              },
+            },
+            [
+              ui.text(line.oldNo ? String(line.oldNo) : "", { size: 9, mono: true, color: "text-weaker", w: 28, shrink: false }),
+              ui.text(line.newNo ? String(line.newNo) : "", { size: 9, mono: true, color: "text-weaker", w: 28, shrink: false }),
+              ui.text(`${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`, {
+                size: 10,
+                mono: true,
+                color: line.kind === "add" ? "status-success" : line.kind === "del" ? "status-danger" : "text-base",
+                grow: 1,
+                shrink: true,
+                wrap: true,
+              }),
+              ...(hits.length > 0
+                ? [
+                    ui.badge({
+                      key: "draft-hit",
+                      text: `草稿 ${hits.length}`,
+                      variant: "warning",
+                      help: hits.map((comment) => comment.body).join("\n").slice(0, 200),
+                    }) as UiNode,
+                  ]
+                : []),
+            ],
+          ),
+        )
+      })
+      if (display.truncated) {
+        rows.push(
+          ui.text("… 仅显示前 600 行差异；可用上方「添加行内评论」输入其它有效行号", {
+            key: "prdiff-more",
+            size: 10,
+            color: "text-weaker",
+          }),
+        )
+      }
+    }
+    if (rows.length === 0) {
+      return ui.box(
+        {
+          key: "prfile-patch-text",
+          w: "full",
+          px: 10,
+          py: 8,
+          fill: "bg-weak",
+          border: "border-weak",
+          borderWidth: 1,
+          radius: 6,
+        },
+        [ui.text("(没有可显示的补丁)", { size: 10, mono: true, color: "text-base", wrap: true })],
+      )
+    }
+    return ui.col(
+      { key: "prfile-lines", w: "full", gap: 0, px: 8, py: 6, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+      rows,
     )
   }
 
@@ -4911,28 +5744,15 @@ export default plugin.defineWindow((ctx) => {
             ...(selected
               ? [
                   ui.col({ key: `prfile-patch:${file.path}`, w: "full", ml: 16, gap: 4 }, [
-                    ui.box(
-                      {
-                        key: "prfile-patch-text",
-                        w: "full",
-                        px: 10,
-                        py: 8,
-                        fill: "bg-weak",
-                        border: "border-weak",
-                        borderWidth: 1,
-                        radius: 6,
-                      },
-                      [
-                        ui.text(file.patch ? clipDiff(file.patch) : "(没有可显示的补丁)", {
-                          size: 10,
-                          mono: true,
-                          color: "text-base",
-                          wrap: true,
-                          selectable: true,
-                        }),
-                      ],
-                    ),
+                    buildPrDiffLines(state, detail, file),
                     ui.row({ key: "prfile-patch-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
+                      ui.text("点击任意 diff 行可直接添加草稿评论", {
+                        key: "prfile-diff-hint",
+                        size: 10,
+                        color: "text-weaker",
+                        grow: 1,
+                        wrap: true,
+                      }),
                       ui.button({
                         key: `prfile-comment:${file.path}`,
                         text: "添加行内评论",
@@ -6583,6 +7403,8 @@ export default plugin.defineWindow((ctx) => {
       content = buildHistory(view, state)
     } else if (state.tab === "branches") {
       content = buildBranches(view, state)
+    } else if (state.tab === "repo") {
+      content = buildRepoTab(view, state)
     } else if (state.tab === "pulls" && githubEnabled()) {
       content = buildPulls(view, state)
     } else if (state.tab === "issues" && githubEnabled()) {

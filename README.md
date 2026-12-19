@@ -36,7 +36,8 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   shows state/draft, branch → base and check badge; closed/merged PRs and other authors' PRs remain reachable via
   Search.
 - **PR detail — files, reviews, drafts, merge, CI**: changed files with per-file additions/deletions and expandable
-  patches; reviews and review threads (reply, mark resolved/reopen) with inline comment hunks, side and line numbers;
+  clickable diffs (old/new line numbers, added/removed coloring, draft-comment markers; click any diff line to comment);
+  reviews and review threads (reply, mark resolved/reopen) with inline comment hunks, side and line numbers;
   the PR's own badge when you authored it; submit a review as comment, approve or request changes; merge with
   merge/squash/rebase and optional branch deletion; toggle draft, check out the PR branch, close/reopen and comment.
   Shows the head SHA, fork-PR badge, issue close reason (completed / not_planned / duplicate), label color tooltips,
@@ -44,11 +45,13 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   not allowed). When `gh` reports checks, CI runs show attempt number, jobs with duration, expandable steps, the last
   300 log lines per job, rerun failed/all, cancel active runs, and open on GitHub.
 - **Draft reviews & inline comments**: PR detail loads the session's review drafts (`reviewDrafts`). Expand a changed
-  file and click Add inline comment (or use the draft section's picker) to choose a file, RIGHT/LEFT side and a valid
-  diff line; the line prompt lists valid line numbers parsed from the patch. Draft cards let you edit the summary,
-  change the verdict (COMMENT / APPROVE / REQUEST_CHANGES), edit or remove comments, discard the draft
+  file and click any line in its diff to add a draft comment at that exact path/line/side (added and context lines use
+  `RIGHT` new line numbers, removed lines use `LEFT` old line numbers), or use the 添加行内评论 button to pick a file,
+  side and line from the prompt (the prompt lists valid lines parsed from the patch). Draft cards let you edit the
+  summary, change the verdict (COMMENT / APPROVE / REQUEST_CHANGES), edit or remove comments, discard the draft
   (`reviewDiscard`), and submit it (`reviewSubmit`); when the PR head moved and comments would move into the summary,
-  a second confirmation resubmits with `force`. Nothing reaches GitHub until submission.
+  a second confirmation resubmits with `force`. Nothing reaches GitHub until submission. (The current Psychoscript
+  `ui.diffView` API exposes no line-click callback, so the V2 GUI renders its own clickable diff-line list.)
 - **Issues — write actions**: create an Issue (title + body) from the Issues toolbar; comment, close (with
   completed / not_planned / duplicate reason), reopen, and edit title, body, labels, assignees or milestone from the
   detail `…` menu.
@@ -69,9 +72,15 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   list. The Auto-run switch toggles `agentAuto` for the session.
 - **History operations**: expandable commit details now include copy hash, open on GitHub, cherry-pick and revert
   (with confirmation); the History toolbar offers Undo last commit (`undoCommit`, keeps changes staged).
-- **Stash & worktree management**: the Changes tab lists stashes (`stashList`) with pop (any `stash@{N}`) and drop
+- **Stash & worktree management**: the Changes tab lists stashes (`stashList`) with preview (toggle showing
+  `stashShow` file stats and patch, including untracked files when git supports it), pop (any `stash@{N}`) and drop
   (confirmation) actions; the Branches tab lists worktrees (`worktrees`) and can add a worktree on a new branch, an
   existing branch or detached HEAD, and remove (or force-remove, with confirmation) linked worktrees.
+- **Repo tab (`仓库`)**: shows repository root path (copy), default branch, GitHub remote link, and two management
+  sections: **Tags** (`tags`, `tagCreate`, `tagDelete`, `tagPush`) listing name/target/subject/date with new
+  lightweight or annotated tag, delete local tag and push single or all tags (all with confirmations); and
+  **Remotes** (`remotes`, `remoteAdd`, `remoteSetUrl`, `remoteRemove`) listing fetch URL, separate push URL when
+  present and GitHub web link with add/edit URL/remove actions.
 - **Left sidebar / session header entry**: a compact Git row in the session sidebar and a Git chip in the session
   header show the current session's branch and working-tree summary (changed files, ahead/behind, stash count);
   clicking opens the full Git panel on the right.

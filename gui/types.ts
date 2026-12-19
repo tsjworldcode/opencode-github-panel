@@ -347,6 +347,26 @@ export interface Worktree {
   current: boolean
 }
 
+export interface Tag {
+  name: string
+  target: string
+  date: string
+  subject: string
+}
+
+export interface RemoteInfo {
+  name: string
+  url: string
+  pushUrl: string
+  web: string | null
+}
+
+export interface StashPreview {
+  selector: string
+  stat: string
+  patch: string
+}
+
 export interface AgentPayload {
   body?: string
   reason?: string

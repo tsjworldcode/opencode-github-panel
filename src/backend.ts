@@ -5,7 +5,7 @@ import { homedir } from "node:os"
 import { basename, delimiter, isAbsolute, join } from "node:path"
 import type { events, Issues, Item, methods, Overview, PullRequest, Pulls } from "./schemas"
 import { apiPath, createGitHub, remember } from "./github"
-import { BRANCH_FORMAT, ITEM_QUERY, VIEWER_FIELDS, viewerCan, LOG_FORMAT, parseBranches, parseGqlItem, parseIssues, parseLog, parseRemote, parseStashes, parseStatus, parseWorktreeList, parseWorktrees, FIELD, type GqlItem } from "./git"
+import { BRANCH_FORMAT, ITEM_QUERY, VIEWER_FIELDS, viewerCan, LOG_FORMAT, parseBranches, parseGqlItem, parseIssues, parseLog, parseRemote, parseRemoteList, parseStashes, parseStatus, parseTags, parseWorktreeList, parseWorktrees, FIELD, TAG_FORMAT, type GqlItem } from "./git"
 
 const ISSUE_FIELDS = "number,title,state,url,author,labels,assignees,updatedAt"
 // How long a checkout's folders, remote and default branch are reused before git is asked again.
@@ -798,6 +798,37 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
       write(cwd, ["stash", "pop", ...(selector ? [stashSelector(selector)] : [])]),
     stashList: async ({ cwd }) => parseStashes(await git(cwd, ["stash", "list", "--format=%gd%x1f%cI%x1f%gs"])),
     stashDrop: ({ cwd, selector }) => write(cwd, ["stash", "drop", stashSelector(selector)]),
+    stashShow: async ({ cwd, selector }) => {
+      const sel = stashSelector(selector)
+      // 较新的 git 支持 --include-untracked；旧版本失败时回退到普通 stash show。
+      const show = async (args: readonly string[]) => {
+        try {
+          return await git(cwd, ["stash", "show", "--include-untracked", ...args, sel])
+        } catch {
+          return await git(cwd, ["stash", "show", ...args, sel])
+        }
+      }
+      const [stat, patch] = await Promise.all([show(["--stat"]), show(["-p"])])
+      return { selector: sel, stat, patch }
+    },
+    tags: async ({ cwd }, caller) =>
+      parseTags(await git(cwd, ["for-each-ref", "--sort=-creatordate", `--format=${TAG_FORMAT}`, "refs/tags"], caller.signal)),
+    tagCreate: ({ cwd, name, target, message }) => {
+      const tag = arg(name)
+      const ref = target && target.trim() ? arg(target.trim()) : "HEAD"
+      const note = message?.trim()
+      return write(cwd, note ? ["tag", "-a", tag, "-m", note, ref] : ["tag", tag, ref])
+    },
+    tagDelete: ({ cwd, name }) => write(cwd, ["tag", "-d", arg(name)]),
+    tagPush: async ({ cwd, name }) => {
+      const target = await remote(cwd)
+      const remoteName = arg(target?.name ?? "origin")
+      return write(cwd, name === null ? ["push", remoteName, "--tags"] : ["push", remoteName, `refs/tags/${arg(name)}`], true)
+    },
+    remotes: async ({ cwd }, caller) => parseRemoteList(await git(cwd, ["remote", "-v"], caller.signal)),
+    remoteAdd: ({ cwd, name, url }) => write(cwd, ["remote", "add", arg(name), arg(url)]),
+    remoteRemove: ({ cwd, name }) => write(cwd, ["remote", "remove", arg(name)]),
+    remoteSetUrl: ({ cwd, name, url }) => write(cwd, ["remote", "set-url", arg(name), arg(url)]),
     worktrees: async ({ cwd }) => {
       const [list, top] = await Promise.all([
         git(cwd, ["worktree", "list", "--porcelain"]),

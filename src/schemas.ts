@@ -104,6 +104,32 @@ export const Worktree = Schema.Struct({
 })
 export type Worktree = typeof Worktree.Type
 
+/** One tag from `git for-each-ref refs/tags`: target is the peeled commit for annotated tags. */
+export const Tag = Schema.Struct({
+  name: Schema.String,
+  target: Schema.String,
+  date: Schema.String,
+  subject: Schema.String,
+})
+export type Tag = typeof Tag.Type
+
+/** One configured git remote, from `git remote -v`; `web` is the GitHub URL when the fetch URL is on GitHub. */
+export const RemoteInfo = Schema.Struct({
+  name: Schema.String,
+  url: Schema.String,
+  pushUrl: Schema.String,
+  web: Schema.NullOr(Schema.String),
+})
+export type RemoteInfo = typeof RemoteInfo.Type
+
+/** A stash's file stat summary and patch, for previewing before pop/drop. */
+export const StashPreview = Schema.Struct({
+  selector: Schema.String,
+  stat: Schema.String,
+  patch: Schema.String,
+})
+export type StashPreview = typeof StashPreview.Type
+
 /**
  * What the signed-in user may do with an issue or pull request, as GitHub answers it. Absent when the source does not
  * say (an older server part): the panel then offers everything and GitHub refuses what is not allowed.
@@ -674,6 +700,24 @@ export const methods = {
   stashPop: { input: Schema.Struct({ cwd: Schema.String, selector: Schema.optional(Schema.String) }), output: Output },
   stashList: { input: Cwd, output: Schema.Array(Stash) },
   stashDrop: { input: Schema.Struct({ cwd: Schema.String, selector: Schema.String }), output: Output },
+  stashShow: { input: Schema.Struct({ cwd: Schema.String, selector: Schema.String }), output: StashPreview },
+  tags: { input: Cwd, output: Schema.Array(Tag) },
+  tagCreate: {
+    input: Schema.Struct({
+      cwd: Schema.String,
+      name: Schema.String,
+      target: Schema.NullOr(Schema.String),
+      message: Schema.NullOr(Schema.String),
+    }),
+    output: Output,
+  },
+  tagDelete: { input: Schema.Struct({ cwd: Schema.String, name: Schema.String }), output: Output },
+  /** Pushes one tag when `name` is given, or every tag (`--tags`) when it is null. */
+  tagPush: { input: Schema.Struct({ cwd: Schema.String, name: Schema.NullOr(Schema.String) }), output: Output },
+  remotes: { input: Cwd, output: Schema.Array(RemoteInfo) },
+  remoteAdd: { input: Schema.Struct({ cwd: Schema.String, name: Schema.String, url: Schema.String }), output: Output },
+  remoteRemove: { input: Schema.Struct({ cwd: Schema.String, name: Schema.String }), output: Output },
+  remoteSetUrl: { input: Schema.Struct({ cwd: Schema.String, name: Schema.String, url: Schema.String }), output: Output },
   worktrees: { input: Cwd, output: Schema.Array(Worktree) },
   /** Adds a worktree at `path`: on a new branch (`create`), an existing branch, or detached HEAD when `branch` is null. */
   worktreeAdd: {

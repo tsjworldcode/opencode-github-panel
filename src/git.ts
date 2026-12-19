@@ -1,4 +1,4 @@
-import type { Branch, Can, Check, Commit, FileChange, Issue, Item, ItemRef, Label, PullRequest, Pulls, Ref, Remote, Worktree } from "./schemas"
+import type { Branch, Can, Check, Commit, FileChange, Issue, Item, ItemRef, Label, PullRequest, Pulls, Ref, Remote, RemoteInfo, Tag, Worktree } from "./schemas"
 
 export const FIELD = "\x1f"
 export const RECORD = "\x1e"
@@ -212,6 +212,40 @@ export function parseWorktreeList(output: string, current = ""): Worktree[] {
         },
       ]
     })
+}
+
+export const TAG_FORMAT = ["%(refname:short)", "%(objectname)", "%(*objectname)", "%(creatordate:iso-strict)", "%(subject)"].join("%1f")
+
+/** Parses `git for-each-ref --format=$TAG_FORMAT refs/tags`: annotated tags point at their peeled commit. */
+export function parseTags(output: string): Tag[] {
+  return output
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0)
+    .map((line) => {
+      const [name = "", object = "", peeled = "", date = "", subject = ""] = line.split("\x1f")
+      return { name, target: peeled || object, date, subject }
+    })
+}
+
+/** Parses `git remote -v` into configured remotes; `pushUrl` stays empty when it equals the fetch URL. */
+export function parseRemoteList(output: string): RemoteInfo[] {
+  const map = new Map<string, { url: string; pushUrl: string }>()
+  for (const raw of output.split(/\r?\n/)) {
+    const match = /^(\S+)\s+(.+?)\s+\((fetch|push)\)$/.exec(raw.trim())
+    if (!match) continue
+    const [, name, url, kind] = match
+    if (!name || !url) continue
+    const entry = map.get(name) ?? { url: "", pushUrl: "" }
+    if (kind === "fetch") entry.url = url
+    else entry.pushUrl = url
+    map.set(name, entry)
+  }
+  return [...map.entries()].map(([name, { url, pushUrl }]) => ({
+    name,
+    url,
+    pushUrl: pushUrl && pushUrl !== url ? pushUrl : "",
+    web: parseRemote(name, url)?.web ?? null,
+  }))
 }
 
 /** Parses `git stash list --format=%gd%x1f%cI%x1f%gs`, one stash per line. */

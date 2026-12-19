@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { layout } from "./graph"
-import { parseBranches, parseDecorations, parseLog, parseRemote, parseStashes, parseStatus, parseWorktreeList, parseWorktrees, pullFor } from "./git"
+import { parseBranches, parseDecorations, parseLog, parseRemote, parseRemoteList, parseStashes, parseStatus, parseTags, parseWorktreeList, parseWorktrees, pullFor } from "./git"
 import type { PullRequest } from "./schemas"
 
 describe("parseStatus", () => {
@@ -158,6 +158,37 @@ test("parseWorktreeList and parseStashes", () => {
     { selector: "stash@{1}", date: "2026-12-17T09:00:00+08:00", message: "on feature: work" },
   ])
   expect(parseStashes("")).toEqual([])
+})
+
+test("parseTags and parseRemoteList", () => {
+  expect(
+    parseTags(
+      [
+        "v1.0.0\x1f1111111111111111111111111111111111111111\x1f2222222222222222222222222222222222222222\x1f2026-12-18T10:00:00+08:00\x1fRelease 1.0",
+        "light\x1f3333333333333333333333333333333333333333\x1f\x1f2026-12-17T10:00:00+08:00\x1fLightweight tag",
+      ].join("\n"),
+    ),
+  ).toEqual([
+    { name: "v1.0.0", target: "2222222222222222222222222222222222222222", date: "2026-12-18T10:00:00+08:00", subject: "Release 1.0" },
+    { name: "light", target: "3333333333333333333333333333333333333333", date: "2026-12-17T10:00:00+08:00", subject: "Lightweight tag" },
+  ])
+  expect(parseTags("")).toEqual([])
+  const remotes = parseRemoteList(
+    [
+      "origin\thttps://github.com/anomalyco/opencode.git (fetch)",
+      "origin\thttps://github.com/anomalyco/opencode.git (push)",
+      "fork\tgit@github.com:someone/opencode.git (fetch)",
+      "fork\thttps://github.com/me/opencode.git (push)",
+      "local\tE:/repos/local.git (fetch)",
+      "local\tE:/repos/local.git (push)",
+    ].join("\n"),
+  )
+  expect(remotes).toEqual([
+    { name: "origin", url: "https://github.com/anomalyco/opencode.git", pushUrl: "", web: "https://github.com/anomalyco/opencode" },
+    { name: "fork", url: "git@github.com:someone/opencode.git", pushUrl: "https://github.com/me/opencode.git", web: "https://github.com/someone/opencode" },
+    { name: "local", url: "E:/repos/local.git", pushUrl: "", web: null },
+  ])
+  expect(parseRemoteList("")).toEqual([])
 })
 
 test("parseRemote", () => {

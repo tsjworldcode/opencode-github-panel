@@ -1,10 +1,10 @@
 #:schema ../node_modules/@opencode/plugin-v2/gui-experimental/plugin.schema.json
 id = "github-panel"
 name = "GitHub Panel (V2 Lite)"
-version = "0.6.0"
+version = "0.7.0"
 contract = "1.22"
 entry = "init.ts"
-description = "View Git history, branches, unpushed commits and worktrees, GitHub PRs/Issues, CI runs, inbox, draft reviews and Agent approvals in OpenCode Desktop V2."
+description = "View Git history, branches, tags, remotes, stash previews, worktrees and unpushed commits, plus GitHub PRs/Issues, CI runs, inbox, draft inline-review comments and Agent approvals in OpenCode Desktop V2."
 capabilities = ["server-write"]
 
 [[stores]]
