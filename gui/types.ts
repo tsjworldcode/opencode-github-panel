@@ -98,6 +98,72 @@ export interface Pulls {
   items: PullRequest[]
 }
 
+export interface Outgoing {
+  unpushed: Commit[]
+  base: string | null
+  ahead: number
+}
+
+export interface InboxEntry {
+  thread: string | null
+  repo: string
+  number: number | null
+  kind: "issue" | "pr" | "other"
+  title: string
+  reason: string
+  updated: string
+  unread: boolean
+  url: string
+}
+
+export interface Inbox {
+  error: string | null
+  notifications: InboxEntry[]
+  reviews: InboxEntry[]
+  assigned: InboxEntry[]
+  authored: InboxEntry[]
+}
+
+export interface RepoDefaults {
+  title: string
+  body: string
+  template?: string
+}
+
+export type DraftEvent = "COMMENT" | "APPROVE" | "REQUEST_CHANGES"
+
+export interface DraftComment {
+  id: string
+  path: string
+  line: number
+  side: "LEFT" | "RIGHT"
+  startLine: number | null
+  body: string
+  source: "agent" | "user"
+  edited: boolean
+}
+
+export interface DraftReview {
+  sessionID: string
+  repo: string
+  number: number
+  sha: string
+  summary: string
+  event: DraftEvent
+  note: string
+  source: "agent" | "user"
+  comments: DraftComment[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ReviewSubmitResult {
+  submitted: boolean
+  url: string | null
+  moved: DraftComment[]
+  message: string
+}
+
 export interface Issue {
   number: number
   title: string

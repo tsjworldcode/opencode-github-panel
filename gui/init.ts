@@ -8,12 +8,21 @@ import type {
   ChangedFile,
   Commit,
   CommitDetails,
+  DraftComment,
+  DraftEvent,
+  DraftReview,
   FileChange,
+  Inbox,
+  InboxEntry,
   Issues,
   ItemDetail,
+  Job,
+  Outgoing,
   Overview,
   Pulls,
   Ref,
+  RepoDefaults,
+  ReviewSubmitResult,
   Reviews,
   Run,
   RunDetails,
@@ -152,6 +161,9 @@ interface GithubDetail {
   logs?: Record<number, string>
   logLoading?: Record<number, boolean>
   logError?: Record<number, string>
+  drafts?: DraftReview[]
+  draftsLoading?: boolean
+  draftsError?: string
 }
 
 interface SearchState {
@@ -173,9 +185,76 @@ function splitList(value: string): string[] {
   return [...new Set(value.split(/[,，\n]+/).map((part) => part.trim()).filter(Boolean))]
 }
 
-function githubStateLabel(state: "OPEN" | "CLOSED" | "MERGED", draft = false): string {
+/** 解析 unified diff 的变更块，列出可评论的旧/新文件行号（GitHub 行内评论必须落在 diff hunk 内）。 */
+function patchLines(patch: string, side: "LEFT" | "RIGHT"): number[] {
+  const lines: number[] = []
+  let oldLine = 0
+  let newLine = 0
+  let inHunk = false
+  for (const raw of patch.split(/\r?\n/)) {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw)
+    if (hunk) {
+      oldLine = Number(hunk[1])
+      newLine = Number(hunk[2])
+      inHunk = true
+      continue
+    }
+    if (!inHunk) continue
+    if (raw.startsWith("+")) {
+      if (side === "RIGHT") lines.push(newLine)
+      newLine++
+    } else if (raw.startsWith("-")) {
+      if (side === "LEFT") lines.push(oldLine)
+      oldLine++
+    } else if (raw.startsWith(" ")) {
+      lines.push(side === "RIGHT" ? newLine : oldLine)
+      oldLine++
+      newLine++
+    } else if (!raw.startsWith("\\")) {
+      inHunk = false
+    }
+  }
+  return lines
+}
+
+function previewLines(lines: readonly number[]): string {
+  const shown = lines.slice(0, 24).join(", ")
+  return lines.length > 24 ? `${shown} …（共 ${lines.length} 行）` : shown
+}
+
+function inboxReasonLabel(reason: string): string {
+  switch (reason) {
+    case "review_requested":
+      return "待审查"
+    case "assign":
+      return "指派"
+    case "author":
+      return "我发起"
+    case "mention":
+      return "提及"
+    case "team_mention":
+      return "团队提及"
+    case "comment":
+      return "评论"
+    case "state_change":
+      return "状态变化"
+    case "ci_activity":
+      return "CI 活动"
+    default:
+      return reason || "通知"
+  }
+}
+
+function closeReasonLabel(reason: string): string {
+  if (reason === "completed") return "已完成"
+  if (reason === "not_planned") return "不计划处理"
+  if (reason === "duplicate") return "重复"
+  return reason
+}
+
+function githubStateLabel(state: "OPEN" | "CLOSED" | "MERGED", draft = false, reason?: string): string {
   if (state === "MERGED") return "已合并"
-  if (state === "CLOSED") return "已关闭"
+  if (state === "CLOSED") return reason ? `已关闭（${closeReasonLabel(reason)}）` : "已关闭"
   return draft ? "草稿" : "打开"
 }
 
@@ -284,6 +363,17 @@ function ciRunVariant(run: Run): "neutral" | "accent" | "warning" | "danger" | "
   return "neutral"
 }
 
+function jobDurationLabel(job: Job): string {
+  if (!job.started || !job.completed) return ""
+  const ms = Date.parse(job.completed) - Date.parse(job.started)
+  if (!Number.isFinite(ms) || ms < 0) return ""
+  const total = Math.round(ms / 1000)
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  if (minutes >= 60) return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
+  return minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`
+}
+
 function ciJobVariant(job: { status: string; conclusion: string }): "neutral" | "accent" | "warning" | "danger" | "success" {
   if (job.status !== "completed") return "accent"
   if (job.conclusion === "success") return "success"
@@ -347,6 +437,20 @@ interface State {
   worktrees?: Worktree[]
   worktreesLoading: boolean
   worktreesError?: string
+  outgoing?: Outgoing
+  outgoingLoading: boolean
+  outgoingError?: string
+  branchPulls?: Pulls["items"]
+  branchPullsLoading: boolean
+  branchPullsError?: string
+  inbox?: Inbox
+  inboxLoading: boolean
+  inboxError?: string
+  inboxOpen?: boolean
+  prFormOpen?: boolean
+  prFormBase?: string
+  prFormDraft?: boolean
+  prDefaultsLoading?: boolean
 }
 
 function createState(sessionId: string, directory: string): State {
@@ -373,6 +477,9 @@ function createState(sessionId: string, directory: string): State {
     agentLoading: false,
     stashesLoading: false,
     worktreesLoading: false,
+    outgoingLoading: false,
+    branchPullsLoading: false,
+    inboxLoading: false,
   }
 }
 
@@ -509,6 +616,8 @@ export default plugin.defineWindow((ctx) => {
   const reviewEditor = ctx.CreateEditor("")
   const issueTitleEditor = ctx.CreateEditor("")
   const issueBodyEditor = ctx.CreateEditor("")
+  const prTitleEditor = ctx.CreateEditor("")
+  const prBodyEditor = ctx.CreateEditor("")
   const states = new Map<string, State>()
   let chromeVersion = 0
   const prefs = Store.Value<{ showGithub?: boolean }>("prefs", { showGithub: true })
@@ -534,7 +643,7 @@ export default plugin.defineWindow((ctx) => {
   prefs.Changed.Connect(applyGithubVisibility)
 
   // 输入提交说明/评论/审查等文本时宿主不会自动重绘面板：监听编辑器变化，刷新面板以同步文字、占位符与按钮状态。
-  for (const editor of [commitEditor, commentEditor, reviewEditor, issueTitleEditor, issueBodyEditor]) {
+  for (const editor of [commitEditor, commentEditor, reviewEditor, issueTitleEditor, issueBodyEditor, prTitleEditor, prBodyEditor]) {
     editor.Changed.Connect(() => {
       for (const state of states.values()) state.version++
       redraw.Fire()
@@ -629,6 +738,9 @@ export default plugin.defineWindow((ctx) => {
       updateGraph(state)
       state.error = undefined
       state.loadedAt = Date.now()
+      // 未推送提交与分支关联 PR：每次刷新/操作后同步，分支 PR 由后端缓存避免频繁请求 GitHub。
+      void loadOutgoing(state)
+      if (githubEnabled()) void loadBranchPulls(state)
 
       const entry = state.selectedFile
         ? fileEntries(overview).find((item) => item.key === state.selectedFile)
@@ -1154,25 +1266,31 @@ export default plugin.defineWindow((ctx) => {
     detail.reviewsLoading = true
     detail.filesError = undefined
     detail.reviewsError = undefined
+    detail.draftsLoading = true
+    detail.draftsError = undefined
     if (item?.pr?.checks?.length) {
       detail.ciLoading = true
       detail.ciError = undefined
     }
     bump(state)
-    const [filesResult, reviewsResult, runsResult] = await Promise.allSettled([
+    const [filesResult, reviewsResult, runsResult, draftsResult] = await Promise.allSettled([
       call<ChangedFile[]>(state, "prFiles", { repo: detail.repo, number: detail.number, head: item?.pr?.head }),
       call<Reviews>(state, "reviews", { repo: detail.repo, number: detail.number }),
       item?.pr?.checks?.length
         ? call<Run[]>(state, "runs", { repo: detail.repo, branch: item.pr.head, fresh })
         : Promise.resolve(undefined),
+      call<DraftReview[]>(state, "reviewDrafts", { repo: detail.repo, number: detail.number, sessionID: state.sessionId }),
     ])
     if (!isCurrent()) return
     detail.filesLoading = false
     detail.reviewsLoading = false
+    detail.draftsLoading = false
     if (filesResult.status === "fulfilled") detail.files = filesResult.value ?? []
     else detail.filesError = errorMessage(filesResult.reason)
     if (reviewsResult.status === "fulfilled") detail.reviews = reviewsResult.value
     else detail.reviewsError = errorMessage(reviewsResult.reason)
+    if (draftsResult.status === "fulfilled") detail.drafts = draftsResult.value ?? []
+    else detail.draftsError = errorMessage(draftsResult.reason)
     if (item?.pr?.checks?.length) {
       detail.ciLoading = false
       if (runsResult.status === "fulfilled") detail.ciRuns = runsResult.value ?? []
@@ -1276,6 +1394,302 @@ export default plugin.defineWindow((ctx) => {
       reviewEditor.SetText("")
       await loadGithubDetail(state, "pr", detail.repo, detail.number, true)
     }
+  }
+
+  async function reloadDrafts(state: State, detail: GithubDetail) {
+    detail.draftsLoading = true
+    detail.draftsError = undefined
+    bump(state)
+    try {
+      const drafts = await call<DraftReview[]>(state, "reviewDrafts", {
+        repo: detail.repo,
+        number: detail.number,
+        sessionID: state.sessionId,
+      })
+      if (state.detail === detail) detail.drafts = drafts ?? []
+    } catch (error) {
+      if (state.detail === detail) detail.draftsError = errorMessage(error)
+    } finally {
+      if (state.detail === detail) {
+        detail.draftsLoading = false
+        bump(state)
+      }
+    }
+  }
+
+  /** 在指定文件（或先选文件）添加一条草稿行内评论；仅存于服务器草稿，不会直接发到 GitHub。 */
+  async function addDraftCommentAction(state: State, detail: GithubDetail, presetPath?: string) {
+    const item = detail.item
+    if (!item || item.kind !== "pr" || !item.pr || state.action || state.refreshing) return
+    const files = detail.files ?? []
+    let path = presetPath
+    if (!path) {
+      const options = files.slice(0, 40).map((file) => ({
+        value: file.path,
+        label: file.path,
+        description: `${file.status} +${file.additions} -${file.deletions}`,
+      }))
+      if (options.length > 0) {
+        const picked = await Dialog.SelectAsync({ title: "选择要评论的文件", value: options[0]?.value, options })
+        if (!picked) return
+        path = picked
+      } else {
+        const typed = await Dialog.PromptAsync({
+          title: "选择要评论的文件",
+          body: "输入相对仓库根的文件路径（变更文件列表尚未加载）",
+          placeholder: "例如 src/index.ts",
+          confirmLabel: "下一步",
+          cancelLabel: "取消",
+        })
+        if (typed === null || typed === undefined) return
+        path = typed.trim()
+      }
+      if (!path) return
+    }
+    const side = await Dialog.SelectAsync({
+      title: "评论所在行号类型",
+      body: path,
+      value: "RIGHT",
+      options: [
+        { value: "RIGHT", label: "新文件行号（RIGHT）", description: "新增或未修改的行，按新文件行号填写" },
+        { value: "LEFT", label: "旧文件行号（LEFT）", description: "被删除的行，按旧文件行号填写" },
+      ],
+    })
+    if (side !== "RIGHT" && side !== "LEFT") return
+    const currentFile = files.find((file) => file.path === path)
+    const valid = currentFile?.patch ? patchLines(currentFile.patch, side) : []
+    const hint =
+      valid.length > 0
+        ? `有效${side === "RIGHT" ? "新" : "旧"}文件行号：${previewLines(valid)}`
+        : `填写 ${path} 的 diff 变更块中的行号（${side === "RIGHT" ? "新" : "旧"}文件行号）`
+    const lineValue = await Dialog.PromptAsync({
+      title: "评论行号",
+      body: hint,
+      initial: valid.length > 0 ? String(valid[0]) : "1",
+      placeholder: "行号",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (lineValue === null || lineValue === undefined) return
+    const line = Number.parseInt(lineValue.trim(), 10)
+    if (!Number.isFinite(line) || line <= 0) {
+      state.notice = { tone: "danger", text: "请输入有效的行号" }
+      bump(state)
+      return
+    }
+    const comment = await Dialog.PromptAsync({
+      title: "评论内容",
+      body: `${path}:${line}（${side}）\n支持 Markdown 和 suggestion 代码块`,
+      placeholder: "输入评论内容…",
+      confirmLabel: "加入草稿",
+      cancelLabel: "取消",
+    })
+    if (comment === null || comment === undefined) return
+    const text = comment.trim()
+    if (!text) {
+      state.notice = { tone: "danger", text: "评论内容不能为空" }
+      bump(state)
+      return
+    }
+    await runTask(
+      state,
+      "reviewEdit",
+      "添加草稿评论",
+      () =>
+        call<DraftReview>(state, "reviewEdit", {
+          sessionID: state.sessionId,
+          repo: detail.repo,
+          number: detail.number,
+          sha: item.pr!.sha,
+          add: { path, line, side, startLine: null, body: text },
+        }),
+      "已加入审查草稿（尚未提交到 GitHub）",
+    )
+    await reloadDrafts(state, detail)
+  }
+
+  async function editDraftSummaryAction(state: State, detail: GithubDetail, draft: DraftReview) {
+    const summary = await Dialog.PromptAsync({
+      title: "编辑审查摘要",
+      body: `PR #${draft.number} 的审查总结（Markdown；请求修改时必填）`,
+      initial: draft.summary,
+      placeholder: "审查总结…",
+      confirmLabel: "保存",
+      cancelLabel: "取消",
+    })
+    if (summary === null || summary === undefined) return
+    const ok = await runTask(
+      state,
+      "reviewEdit",
+      "保存草稿摘要",
+      () =>
+        call<DraftReview>(state, "reviewEdit", {
+          sessionID: draft.sessionID,
+          repo: draft.repo,
+          number: draft.number,
+          summary,
+        }),
+      "草稿摘要已保存",
+    )
+    if (ok) await reloadDrafts(state, detail)
+  }
+
+  async function editDraftEventAction(state: State, detail: GithubDetail, draft: DraftReview) {
+    const event = await Dialog.SelectAsync({
+      title: "选择审查结论",
+      body: draft.note || `PR #${draft.number}`,
+      value: draft.event,
+      options: [
+        { value: "COMMENT", label: "评论（COMMENT）" },
+        { value: "APPROVE", label: "通过（APPROVE）" },
+        { value: "REQUEST_CHANGES", label: "请求修改（REQUEST_CHANGES）" },
+      ],
+    })
+    if (!event) return
+    const ok = await runTask(
+      state,
+      "reviewEdit",
+      "修改草稿结论",
+      () =>
+        call<DraftReview>(state, "reviewEdit", {
+          sessionID: draft.sessionID,
+          repo: draft.repo,
+          number: draft.number,
+          event,
+        }),
+      "草稿结论已更新",
+    )
+    if (ok) await reloadDrafts(state, detail)
+  }
+
+  async function editDraftCommentAction(state: State, detail: GithubDetail, draft: DraftReview, comment: DraftComment) {
+    const body = await Dialog.PromptAsync({
+      title: "编辑行内评论",
+      body: `${comment.path}:${comment.line}（${comment.side === "LEFT" ? "旧行" : "新行"}）`,
+      initial: comment.body,
+      placeholder: "评论内容（支持 Markdown）",
+      confirmLabel: "保存",
+      cancelLabel: "取消",
+    })
+    if (body === null || body === undefined) return
+    const text = body.trim()
+    if (!text) {
+      state.notice = { tone: "danger", text: "评论内容不能为空" }
+      bump(state)
+      return
+    }
+    const ok = await runTask(
+      state,
+      "reviewEdit",
+      "编辑草稿评论",
+      () =>
+        call<DraftReview>(state, "reviewEdit", {
+          sessionID: draft.sessionID,
+          repo: draft.repo,
+          number: draft.number,
+          update: { id: comment.id, body: text },
+        }),
+      "草稿评论已更新",
+    )
+    if (ok) await reloadDrafts(state, detail)
+  }
+
+  async function removeDraftCommentAction(state: State, detail: GithubDetail, draft: DraftReview, comment: DraftComment) {
+    const ok = await runTask(
+      state,
+      "reviewEdit",
+      "移除草稿评论",
+      () =>
+        call<DraftReview>(state, "reviewEdit", {
+          sessionID: draft.sessionID,
+          repo: draft.repo,
+          number: draft.number,
+          remove: comment.id,
+        }),
+      "已从草稿移除评论",
+    )
+    if (ok) await reloadDrafts(state, detail)
+  }
+
+  async function discardDraftAction(state: State, detail: GithubDetail, draft: DraftReview) {
+    const confirmed = await Dialog.ConfirmAsync({
+      title: "丢弃审查草稿？",
+      body: `将丢弃 ${draft.comments.length} 条行内评论和摘要；不会影响 GitHub 上已有的审查。`,
+      confirmLabel: "丢弃草稿",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!confirmed) return
+    const ok = await runTask(
+      state,
+      "reviewDiscard",
+      "丢弃审查草稿",
+      () =>
+        call<string>(state, "reviewDiscard", {
+          sessionID: draft.sessionID,
+          repo: draft.repo,
+          number: draft.number,
+        }),
+      "草稿已丢弃",
+    )
+    if (ok) await reloadDrafts(state, detail)
+  }
+
+  async function submitDraftAction(state: State, detail: GithubDetail, draft: DraftReview) {
+    if (state.action || state.refreshing) return
+    const eventLabel = draft.event === "APPROVE" ? "通过" : draft.event === "REQUEST_CHANGES" ? "请求修改" : "评论"
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `提交审查草稿（${eventLabel}）？`,
+      body: `将把 ${draft.comments.length} 条行内评论和审查摘要提交到 GitHub 上的 PR #${draft.number}；提交后无法在此编辑。`,
+      confirmLabel: "提交审查",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    state.action = "reviewSubmit"
+    state.notice = undefined
+    bump(state)
+    let failure: string | undefined
+    let submitted = false
+    let message = ""
+    try {
+      const send = (force: boolean) =>
+        call<ReviewSubmitResult>(state, "reviewSubmit", {
+          sessionID: draft.sessionID,
+          repo: draft.repo,
+          number: draft.number,
+          force,
+        })
+      let result = await send(false)
+      if (!result.submitted) {
+        // 草稿针对旧提交或行号已失效且未强提交：询问是否强制提交（失效评论并入摘要）。
+        const force = await Dialog.ConfirmAsync({
+          title: "PR 已有新提交，仍要提交审查？",
+          body: `${result.message}\n提交后，失效行的评论会合并到审查摘要中。`,
+          confirmLabel: "仍要提交",
+          cancelLabel: "取消",
+          destructive: true,
+        })
+        if (!force) {
+          state.action = undefined
+          bump(state)
+          return
+        }
+        result = await send(true)
+      }
+      submitted = result.submitted
+      message = result.message
+    } catch (error) {
+      failure = errorMessage(error)
+    }
+    state.action = undefined
+    state.notice = failure
+      ? { tone: "danger", text: `提交审查失败：${failure}` }
+      : submitted
+        ? { tone: "success", text: `审查已提交：${message}` }
+        : { tone: "danger", text: message || "审查未提交" }
+    bump(state)
+    await reloadDrafts(state, detail)
+    if (submitted) await loadGithubDetail(state, "pr", detail.repo, detail.number, true)
   }
 
   async function toggleDraftAction(state: State) {
@@ -1997,6 +2411,277 @@ export default plugin.defineWindow((ctx) => {
     System.OpenExternal(`${remote.web}/commit/${hash}`)
   }
 
+  async function loadOutgoing(state: State) {
+    if (state.outgoingLoading) return
+    state.outgoingLoading = true
+    state.outgoingError = undefined
+    bump(state)
+    try {
+      const result = await call<Outgoing>(state, "outgoing", { cwd: state.cwd || state.directory })
+      state.outgoing = result ?? { unpushed: [], base: null, ahead: 0 }
+    } catch (error) {
+      state.outgoingError = errorMessage(error)
+    } finally {
+      state.outgoingLoading = false
+      bump(state)
+    }
+  }
+
+  /** 读取本地分支各自关联的 PR（branchPulls），用于分支列表与头部徽章。 */
+  async function loadBranchPulls(state: State, fresh = false) {
+    if (state.branchPullsLoading) return
+    if (!githubEnabled() || !githubRepo(state)) {
+      state.branchPulls = []
+      state.branchPullsError = undefined
+      return
+    }
+    const names = state.branches.filter((branch) => !branch.remote).map((branch) => branch.name)
+    const current = state.overview?.branch
+    if (current && !names.includes(current)) names.push(current)
+    if (names.length === 0) {
+      state.branchPulls = []
+      return
+    }
+    state.branchPullsLoading = true
+    state.branchPullsError = undefined
+    bump(state)
+    try {
+      const result = await call<Pulls>(state, "branchPulls", {
+        cwd: state.cwd || state.directory,
+        names,
+        fresh,
+      })
+      if (result?.error) {
+        state.branchPulls = []
+        state.branchPullsError = result.error
+      } else {
+        state.branchPulls = result?.items ?? []
+      }
+    } catch (error) {
+      state.branchPullsError = errorMessage(error)
+    } finally {
+      state.branchPullsLoading = false
+      bump(state)
+    }
+  }
+
+  /** 从分支徽章或通知条目打开 PR/Issue 详情，并与标签页联动。 */
+  function openLinkedItem(
+    state: State,
+    kind: "pr" | "issue",
+    repo: string,
+    number: number,
+    options: { closeInbox?: boolean } = {},
+  ) {
+    if (!githubEnabled()) {
+      state.notice = { tone: "danger", text: "GitHub 标签已在设置中关闭，无法打开详情" }
+      bump(state)
+      return
+    }
+    state.tab = kind === "pr" ? "pulls" : "issues"
+    if (options.closeInbox) state.inboxOpen = false
+    state.detail = undefined
+    bump(state)
+    void loadGithubDetail(state, kind, repo, number, false)
+  }
+
+  function openBranchPr(state: State, pr: Pulls["items"][number]) {
+    const repo = githubRepo(state)
+    if (!repo) {
+      state.notice = { tone: "danger", text: "未检测到 GitHub 远程仓库，无法打开 PR" }
+      bump(state)
+      return
+    }
+    openLinkedItem(state, "pr", repo, pr.number)
+  }
+
+  async function loadInbox(state: State, fresh = false, quiet = false) {
+    if (state.inboxLoading) return
+    state.inboxLoading = true
+    if (!quiet) {
+      state.inboxError = undefined
+      bump(state)
+    }
+    try {
+      const inbox = await call<Inbox>(state, "inbox", { fresh })
+      const next = inbox ?? { error: null, notifications: [], reviews: [], assigned: [], authored: [] }
+      state.inbox = next
+      state.inboxError = next.error ?? undefined
+    } catch (error) {
+      state.inboxError = errorMessage(error)
+    } finally {
+      state.inboxLoading = false
+      bump(state)
+    }
+  }
+
+  async function toggleInbox(state: State) {
+    if (state.inboxOpen) {
+      state.inboxOpen = false
+      bump(state)
+      return
+    }
+    state.inboxOpen = true
+    bump(state)
+    // 打开收件箱时重新读取一次，未读状态可能已在别处变化。
+    await loadInbox(state, true)
+  }
+
+  async function markAllInboxRead(state: State) {
+    if (state.action || state.refreshing) return
+    const confirmed = await Dialog.ConfirmAsync({
+      title: "将全部 GitHub 通知标为已读？",
+      body: "会在 GitHub 账号上把所有通知线程标记为已读；此操作同步到 GitHub。",
+      confirmLabel: "全部标为已读",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const ok = await runTask(
+      state,
+      "inboxRead",
+      "全部标为已读",
+      () => call<unknown>(state, "markRead", { thread: null }),
+      "已全部标为已读",
+    )
+    if (ok) await loadInbox(state, true)
+  }
+
+  async function openInboxEntry(state: State, entry: InboxEntry) {
+    if (state.action || state.refreshing) return
+    if (entry.thread) {
+      state.action = "inboxRead"
+      bump(state)
+      let failure: string | undefined
+      try {
+        await call<unknown>(state, "markRead", { thread: entry.thread })
+      } catch (error) {
+        failure = errorMessage(error)
+      }
+      state.action = undefined
+      if (failure) {
+        state.notice = { tone: "danger", text: `标记已读失败：${failure}` }
+        bump(state)
+      }
+    }
+    if (entry.number && (entry.kind === "issue" || entry.kind === "pr") && githubEnabled()) {
+      openLinkedItem(state, entry.kind, entry.repo, entry.number, { closeInbox: true })
+    } else if (entry.url) {
+      System.OpenExternal(entry.url)
+    }
+    if (entry.thread) await loadInbox(state, false, true)
+  }
+
+  async function loadPrDefaults(state: State, base: string, overwrite: boolean) {
+    state.prDefaultsLoading = true
+    bump(state)
+    try {
+      const defaults = await call<RepoDefaults>(state, "prDefaults", { cwd: state.cwd || state.directory, base })
+      if (!state.prFormOpen) return
+      if (overwrite || !prTitleEditor.Text().trim()) prTitleEditor.SetText(defaults?.title ?? "")
+      if (overwrite || !prBodyEditor.Text().trim()) {
+        const body = defaults?.template
+          ? `${defaults?.body ? `${defaults.body}\n\n` : ""}${defaults.template}`
+          : (defaults?.body ?? "")
+        prBodyEditor.SetText(body)
+      }
+    } catch (error) {
+      state.notice = { tone: "danger", text: `读取 PR 默认内容失败：${errorMessage(error)}` }
+    } finally {
+      state.prDefaultsLoading = false
+      bump(state)
+    }
+  }
+
+  async function openPrForm(state: State) {
+    if (state.action || state.refreshing) return
+    const base = state.overview?.defaultBranch ?? state.overview?.branch ?? "main"
+    state.prFormOpen = true
+    state.prFormBase = base
+    state.prFormDraft = false
+    prTitleEditor.SetText("")
+    prBodyEditor.SetText("")
+    bump(state)
+    await loadPrDefaults(state, base, true)
+  }
+
+  async function changePrBaseAction(state: State) {
+    if (state.action || state.refreshing) return
+    const base = await Dialog.PromptAsync({
+      title: "更改 PR 目标分支",
+      body: "填写仓库中已存在的目标分支（例如 main）",
+      initial: state.prFormBase ?? state.overview?.defaultBranch ?? "main",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (base === null || base === undefined) return
+    const trimmed = base.trim()
+    if (!trimmed) {
+      state.notice = { tone: "danger", text: "目标分支不能为空" }
+      bump(state)
+      return
+    }
+    state.prFormBase = trimmed
+    bump(state)
+    await loadPrDefaults(state, trimmed, false)
+  }
+
+  async function createPrAction(state: State) {
+    if (state.action || state.refreshing) return
+    const title = prTitleEditor.Text().trim()
+    const body = prBodyEditor.Text()
+    const base = (state.prFormBase ?? state.overview?.defaultBranch ?? "").trim()
+    if (!title) {
+      state.notice = { tone: "danger", text: "请输入 PR 标题" }
+      bump(state)
+      prTitleEditor.Focus()
+      return
+    }
+    if (!base) {
+      state.notice = { tone: "danger", text: "请填写目标分支" }
+      bump(state)
+      return
+    }
+    const draft = !!state.prFormDraft
+    const branch = state.overview?.branch ?? "HEAD"
+    const confirmed = await Dialog.ConfirmAsync({
+      title: "新建 Pull Request？",
+      body: `分支：${branch} → ${base}\n${draft ? "类型：草稿 PR\n" : ""}标题：${title}\n（当前分支尚未推送时，后端会先自动推送）`,
+      confirmLabel: "创建 PR",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const cwd = state.cwd ?? state.overview?.root ?? state.directory
+    state.action = "createPr"
+    state.notice = undefined
+    bump(state)
+    let failure: string | undefined
+    let created = ""
+    try {
+      const result = await call<string>(state, "createPr", { cwd, title, body, base, draft })
+      created = typeof result === "string" ? result.trim() : ""
+    } catch (error) {
+      failure = errorMessage(error)
+    }
+    state.action = undefined
+    if (failure) {
+      state.notice = { tone: "danger", text: `创建 PR 失败：${failure}` }
+      bump(state)
+      return
+    }
+    state.prFormOpen = false
+    bump(state)
+    await refresh(state)
+    await loadPulls(state, true)
+    state.notice = { tone: "success", text: created ? `PR 已创建：${created}` : "PR 已创建" }
+    const repo = githubRepo(state)
+    const matched = /\/(\d+)\/?$/.exec(created)
+    if (repo && matched) {
+      state.tab = "pulls"
+      bump(state)
+      await loadGithubDetail(state, "pr", repo, Number(matched[1]), true)
+    }
+  }
+
   async function loadStashes(state: State) {
     if (state.stashesLoading) return
     state.stashesLoading = true
@@ -2252,6 +2937,7 @@ export default plugin.defineWindow((ctx) => {
       if (!state.overview) return
       if (state.tab === "changes") void loadStashes(state)
       if (state.tab === "branches") void loadWorktrees(state)
+      if (githubEnabled() && state.overview.remote) void loadInbox(state, false, true)
     })
   }
 
@@ -2278,6 +2964,12 @@ export default plugin.defineWindow((ctx) => {
       subtitle = "读取 Git 信息…"
     }
     if (state.action) subtitle = `${subtitle} · 处理中…`
+    const currentBranchPr = (state.branchPulls ?? []).find(
+      (pr) => pr.head === overview?.branch && pr.state === "OPEN",
+    )
+    const unreadCount = state.inbox
+      ? [...state.inbox.notifications, ...state.inbox.reviews, ...state.inbox.assigned, ...state.inbox.authored].filter((item) => item.unread).length
+      : 0
     return ui.col({ w: "full", px: 12, py: 8, gap: 6, fill: "surface-1" }, [
       ui.row({ w: "full", gap: 8, align: "center" }, [
         ui.icon("github", { size: 16, color: "text-weak" }),
@@ -2286,6 +2978,39 @@ export default plugin.defineWindow((ctx) => {
           ui.text(subtitle, { size: 11, color: "text-weak", mono: true, truncate: true, wrap: false }),
         ]),
         ui.row({ gap: 4, align: "center", shrink: false }, [
+          ...(githubEnabled() && overview?.remote
+            ? [
+                ui.button({
+                  key: "inbox",
+                  text: unreadCount > 0 ? `通知 ${unreadCount}` : "通知",
+                  icon: "notifications",
+                  size: "small",
+                  variant: state.inboxOpen ? "neutral" : "ghost",
+                  help: state.inboxError ? `GitHub 通知（读取失败：${state.inboxError}）` : unreadCount > 0 ? `GitHub 通知，${unreadCount} 条未读` : "GitHub 通知收件箱",
+                  disabled: busy,
+                  loading: state.action === "inboxRead",
+                  onPress: view.Handler(() => {
+                    void toggleInbox(state)
+                  }),
+                }) as UiNode,
+              ]
+            : []),
+          ...(currentBranchPr
+            ? [
+                ui.button({
+                  key: "header-pr",
+                  text: currentBranchPr.draft ? `草稿 PR #${currentBranchPr.number}` : `PR #${currentBranchPr.number}`,
+                  icon: "review",
+                  size: "small",
+                  variant: "ghost",
+                  help: `打开当前分支关联的 PR #${currentBranchPr.number}`,
+                  disabled: busy,
+                  onPress: view.Handler(() => {
+                    openBranchPr(state, currentBranchPr)
+                  }),
+                }) as UiNode,
+              ]
+            : []),
           ui.button({
             key: "fetch",
             text: "获取",
@@ -2388,7 +3113,13 @@ export default plugin.defineWindow((ctx) => {
           if (!next || next === state.tab || (isGithubTab(next) && !githubEnabled())) return
           state.tab = next
           state.detail = undefined
+          state.inboxOpen = false
           bump(state)
+          if (next === "changes" || next === "history") void loadOutgoing(state)
+          if (next === "branches") {
+            void loadOutgoing(state)
+            void loadBranchPulls(state)
+          }
           if (next === "changes" && !state.stashesLoading) void loadStashes(state)
           if (next === "branches" && !state.worktreesLoading) void loadWorktrees(state)
           if (next === "pulls" && !state.pulls && !state.pullsLoading) void loadPulls(state)
@@ -2498,6 +3229,81 @@ export default plugin.defineWindow((ctx) => {
           }),
         }),
       ],
+    )
+  }
+
+  function buildOutgoingSection(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const outgoing = state.outgoing
+    const unpushed = outgoing?.unpushed ?? []
+    const children: UiNode[] = [
+      ui.row({ key: "outgoing-header", w: "full", px: 8, py: 4, gap: 6, align: "center", wrap: true }, [
+        ui.icon("cloud-upload", { size: 13, color: "text-weak" }),
+        ui.text("未推送提交", { size: 11, weight: "semibold", color: "text-weak" }),
+        ui.badge({ key: "outgoing-count", text: String(unpushed.length), variant: unpushed.length > 0 ? "warning" : "subtle", mono: true }),
+        ...(outgoing?.base
+          ? [
+              ui.text(`相对 ${outgoing.base} 领先 ${outgoing.ahead} 个提交`, {
+                key: "outgoing-base",
+                size: 10,
+                color: "text-weaker",
+                truncate: true,
+                wrap: false,
+              }) as UiNode,
+            ]
+          : []),
+        ...(state.outgoingLoading ? [ui.loader({ key: "outgoing-loader", size: 12 }) as UiNode] : []),
+        ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "outgoing-push",
+          text: "推送",
+          icon: "cloud-upload",
+          size: "small",
+          variant: "contrast",
+          help: "git push（首次推送自动设置上游分支）",
+          disabled: busy || !state.overview?.branch || (unpushed.length === 0 && (outgoing?.ahead ?? 0) === 0),
+          loading: state.action === "push",
+          onPress: view.Handler(() => {
+            void runGitAction(state, "push")
+          }),
+        }),
+      ]),
+    ]
+    if (state.outgoingError) {
+      children.push(
+        ui.box({ key: "outgoing-error", w: "full", px: 8 }, [
+          buildGithubErrorRow(view, `读取未推送提交失败：${state.outgoingError}`, () => {
+            void loadOutgoing(state)
+          }),
+        ]),
+      )
+    }
+    for (const commit of unpushed.slice(0, 10)) {
+      children.push(
+        ui.row({ key: `outgoing:${commit.hash}`, w: "full", px: 8, py: 3, gap: 6, align: "center" }, [
+          ui.badge({ text: commit.hash.slice(0, 7), variant: "neutral", mono: true }),
+          ui.text(commit.subject || "(无提交说明)", {
+            size: 11,
+            color: "text-base",
+            grow: 1,
+            shrink: true,
+            truncate: true,
+            wrap: false,
+          }),
+          ui.text(`${commit.author || "未知作者"} · ${relativeTime(commit.date)}`, {
+            size: 10,
+            color: "text-weaker",
+            shrink: false,
+          }),
+        ]),
+      )
+    }
+    if (unpushed.length > 10) {
+      children.push(ui.text(`… 其余 ${unpushed.length - 10} 个未推送提交`, { key: "outgoing-more", size: 10, color: "text-weaker" }))
+    }
+    return ui.col(
+      { key: "outgoing-section", w: "full", gap: 2, px: 4, pt: 6, pb: 6, fill: "bg-base", border: "border-weak", borderWidth: 1, radius: 6 },
+      children,
     )
   }
 
@@ -2994,9 +3800,14 @@ export default plugin.defineWindow((ctx) => {
     ])
 
     const stashSection = ui.box({ key: "stash-wrap", w: "full", px: 8, pb: 6 }, [buildStashSection(view, state)])
+    const showOutgoing = !!state.outgoingError || (!!state.outgoing && (state.outgoing.unpushed.length > 0 || state.outgoing.ahead > 0))
+    const outgoingSection = showOutgoing
+      ? ui.box({ key: "outgoing-wrap", w: "full", px: 8, pb: 6 }, [buildOutgoingSection(view, state)])
+      : null
     if (entries.length === 0) {
       return ui.col({ w: "full", grow: 1, gap: 0 }, [
         commitBox,
+        ...(outgoingSection ? [outgoingSection] : []),
         stashSection,
         messageBox(
           "circle-check",
@@ -3007,6 +3818,7 @@ export default plugin.defineWindow((ctx) => {
 
     return ui.col({ w: "full", grow: 1, gap: 0 }, [
       commitBox,
+      ...(outgoingSection ? [outgoingSection] : []),
       stashSection,
       ui.col({ key: "changes-list", w: "full", grow: 1, scrollY: true, px: 8, pt: 4, pb: 10, gap: 2 }, nodes),
     ])
@@ -3155,6 +3967,7 @@ export default plugin.defineWindow((ctx) => {
     const commit = state.commits[index]
     if (!commit) return ui.box({})
     const row = state.graph.rows[index]
+    const unpushed = state.outgoing?.unpushed.some((item) => item.hash === commit.hash) ?? false
     const expanded = state.expandedHash === commit.hash
     const refBadges: UiNode[] = commit.refs.map((ref) =>
       ui.badge({
@@ -3190,6 +4003,7 @@ export default plugin.defineWindow((ctx) => {
             }),
             ui.row({ w: "full", gap: 6, align: "center" }, [
               ui.text(commit.hash.slice(0, 7), { size: 11, mono: true, color: "text-weaker" }),
+              ...(unpushed ? [ui.badge({ key: "unpushed", text: "未推送", variant: "warning" }) as UiNode] : []),
               ui.text(commit.author || "未知作者", {
                 size: 11,
                 color: "text-weak",
@@ -3268,6 +4082,42 @@ export default plugin.defineWindow((ctx) => {
     if (branch.gone) meta.push(ui.badge({ key: "gone", text: "上游已删除", variant: "warning" }))
     if (branch.ahead > 0) meta.push(ui.badge({ key: "ahead", text: `↑${branch.ahead}`, variant: "success", mono: true }))
     if (branch.behind > 0) meta.push(ui.badge({ key: "behind", text: `↓${branch.behind}`, variant: "warning", mono: true }))
+    // 分支关联 PR：branchPulls 按 head 分支名匹配本地分支。
+    const relatedPrs = branch.remote ? [] : (state.branchPulls ?? []).filter((pr) => pr.head === branch.name)
+    const prChips: UiNode[] = []
+    for (const pr of relatedPrs.slice(0, 3)) {
+      const label =
+        pr.state === "OPEN"
+          ? pr.draft
+            ? `草稿 #${pr.number}`
+            : `PR #${pr.number}`
+          : pr.state === "MERGED"
+            ? `已合并 #${pr.number}`
+            : `已关闭 #${pr.number}`
+      prChips.push(
+        ui.row(
+          {
+            key: `branch-pr:${branch.name}:${pr.number}`,
+            gap: 3,
+            px: 5,
+            py: 1,
+            align: "center",
+            radius: 4,
+            fill: "bg-weak",
+            hover: "surface-hover",
+            help: `打开 PR #${pr.number}${pr.title ? ` · ${pr.title}` : ""}（${pr.state}）`,
+            onPress: () => openBranchPr(state, pr),
+          },
+          [
+            ui.icon("review", { size: 11, color: pr.state === "OPEN" ? "accent" : "text-weak" }),
+            ui.text(label, { size: 10, color: "text-base" }),
+          ],
+        ),
+      )
+    }
+    if (relatedPrs.length > 3) {
+      prChips.push(ui.text(`+${relatedPrs.length - 3}`, { key: "branch-pr-more", size: 10, color: "text-weaker" }))
+    }
     const detail = [
       branch.upstream ? `→ ${branch.upstream}` : "",
       branch.subject || "(无提交说明)",
@@ -3357,9 +4207,26 @@ export default plugin.defineWindow((ctx) => {
             ...meta,
           ]),
           ui.text(detail, { size: 11, color: "text-weak", truncate: true, wrap: false }),
+          ...(prChips.length > 0
+            ? [
+                ui.row(
+                  { key: `branch-prs:${key}`, w: "full", gap: 4, align: "center", wrap: true },
+                  prChips,
+                ) as UiNode,
+              ]
+            : []),
         ]),
         ...(branch.worktree
-          ? [ui.text("其它工作区", { size: 10, color: "text-weaker" }) as UiNode]
+          ? [
+              ui.text(`其它工作区：${branch.worktree}`, {
+                size: 10,
+                color: "text-weaker",
+                maxW: 200,
+                truncate: true,
+                wrap: false,
+                help: `工作树目录：${branch.worktree}`,
+              }) as UiNode,
+            ]
           : []),
         ...actions,
       ],
@@ -3370,7 +4237,10 @@ export default plugin.defineWindow((ctx) => {
     const branches = state.branches
     const busy = !!state.action || state.refreshing
     const toolbar = ui.row({ key: "branches-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 8, align: "center" }, [
-      ui.text(`共 ${branches.length} 个分支`, { size: 11, color: "text-weaker", grow: 1, truncate: true }),
+      ui.text(
+        `共 ${branches.length} 个分支${state.branchPullsLoading ? " · 读取关联 PR…" : ""}`,
+        { size: 11, color: "text-weaker", grow: 1, truncate: true },
+      ),
       ui.button({
         key: "new-branch",
         text: "新建分支",
@@ -3384,9 +4254,17 @@ export default plugin.defineWindow((ctx) => {
         }),
       }),
     ])
+    const branchPullError = state.branchPullsError
+      ? ui.box({ key: "branch-pr-error", w: "full", px: 8, pb: 6 }, [
+          buildGithubErrorRow(view, `读取分支关联 PR 失败：${state.branchPullsError}`, () => {
+            void loadBranchPulls(state, true)
+          }),
+        ])
+      : null
     if (branches.length === 0) {
       return ui.col({ w: "full", grow: 1, gap: 0 }, [
         toolbar,
+        ...(branchPullError ? [branchPullError] : []),
         messageBox("branch-out", state.loading ? "读取分支信息…" : "没有分支信息"),
       ])
     }
@@ -3405,6 +4283,7 @@ export default plugin.defineWindow((ctx) => {
     section("远程分支", "remote", remotes)
     return ui.col({ w: "full", grow: 1, gap: 0 }, [
       toolbar,
+      ...(branchPullError ? [branchPullError] : []),
       ui.virtualList({
         key: "branches-list",
         w: "full",
@@ -3496,7 +4375,7 @@ export default plugin.defineWindow((ctx) => {
 
   function buildIssueRow(state: State, issue: Issues["items"][number]): UiNode {
     const labels = issue.labels.slice(0, 3).map((label) =>
-      ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle" }),
+      ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle", help: label.color ? `#${label.color}` : undefined }),
     )
     if (issue.labels.length > 3) labels.push(ui.badge({ key: "labels-more", text: `+${issue.labels.length - 3}`, variant: "subtle" }))
     return ui.row(
@@ -3535,6 +4414,137 @@ export default plugin.defineWindow((ctx) => {
             }),
             ...labels,
           ]),
+        ]),
+      ],
+    )
+  }
+
+  function draftCommentCard(
+    view: View,
+    state: State,
+    detail: GithubDetail,
+    draft: DraftReview,
+    comment: DraftComment,
+    busy: boolean,
+  ): UiNode {
+    return ui.col({ key: `draft-comment:${comment.id}`, w: "full", gap: 2, px: 8, py: 5, fill: "bg-base", radius: 4 }, [
+      ui.row({ w: "full", gap: 5, align: "center", wrap: true }, [
+        ui.badge({ text: `${comment.side === "LEFT" ? "旧行" : "新行"} ${comment.line}`, variant: "subtle", mono: true }),
+        ui.text(`${comment.path}${comment.startLine ? `:${comment.startLine}-${comment.line}` : ""}`, {
+          size: 10,
+          mono: true,
+          color: "text-weak",
+          grow: 1,
+          shrink: true,
+          truncate: true,
+          wrap: false,
+        }),
+        ...(comment.source === "agent" ? [ui.badge({ key: "agent", text: "Agent", variant: "subtle" }) as UiNode] : []),
+        ...(comment.edited ? [ui.badge({ key: "edited", text: "已编辑", variant: "accent" }) as UiNode] : []),
+        ui.button({
+          key: `draft-comment-edit:${comment.id}`,
+          text: "编辑",
+          icon: "edit",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: view.Handler(() => {
+            void editDraftCommentAction(state, detail, draft, comment)
+          }),
+        }),
+        ui.button({
+          key: `draft-comment-remove:${comment.id}`,
+          text: "移除",
+          icon: "close",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: view.Handler(() => {
+            void removeDraftCommentAction(state, detail, draft, comment)
+          }),
+        }),
+      ]),
+      ui.text(comment.body, { size: 11, color: "text-base", wrap: true, selectable: true }),
+    ])
+  }
+
+  function draftReviewCard(view: View, state: State, detail: GithubDetail, draft: DraftReview, busy: boolean): UiNode {
+    const eventLabel = draft.event === "APPROVE" ? "通过" : draft.event === "REQUEST_CHANGES" ? "请求修改" : "评论"
+    const variant = draft.event === "APPROVE" ? "success" : draft.event === "REQUEST_CHANGES" ? "warning" : "neutral"
+    return ui.col(
+      { key: `draft:${draft.sessionID}`, w: "full", gap: 4, px: 10, py: 8, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+      [
+        ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+          ui.badge({ text: `草稿 · ${eventLabel}`, variant }),
+          ...(draft.source === "agent" ? [ui.badge({ key: "agent", text: "Agent 起草", variant: "subtle" }) as UiNode] : []),
+          ...(draft.sessionID === state.sessionId ? [ui.badge({ key: "current", text: "本会话", variant: "accent" }) as UiNode] : []),
+          ui.text(
+            `head ${draft.sha.slice(0, 7)} · ${draft.comments.length} 条行内评论 · 更新 ${relativeTime(Math.floor(draft.updatedAt / 1000))}`,
+            { size: 10, color: "text-weaker", grow: 1, shrink: true, truncate: true, wrap: false },
+          ),
+        ]),
+        ...(draft.note ? [ui.text(`说明：${draft.note}`, { key: "draft-note", size: 10, color: "text-weak", wrap: true }) as UiNode] : []),
+        ui.box({ key: "draft-summary", w: "full", px: 8, py: 6, fill: "bg-base", radius: 4 }, [
+          ui.text(draft.summary?.trim() ? draft.summary : "(无摘要)", { size: 12, color: "text-base", wrap: true, selectable: true }),
+        ]),
+        ...draft.comments.map((comment) => draftCommentCard(view, state, detail, draft, comment, busy)),
+        ui.row({ key: "draft-actions", w: "full", gap: 6, align: "center", wrap: true }, [
+          ui.button({
+            key: `draft-add:${draft.sessionID}`,
+            text: "添加行内评论",
+            icon: "plus",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void addDraftCommentAction(state, detail)
+            }),
+          }),
+          ui.button({
+            key: `draft-summary-edit:${draft.sessionID}`,
+            text: "编辑摘要",
+            icon: "edit",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void editDraftSummaryAction(state, detail, draft)
+            }),
+          }),
+          ui.button({
+            key: `draft-event-edit:${draft.sessionID}`,
+            text: "改结论",
+            icon: "checklist",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void editDraftEventAction(state, detail, draft)
+            }),
+          }),
+          ui.button({
+            key: `draft-discard:${draft.sessionID}`,
+            text: "丢弃",
+            icon: "trash",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void discardDraftAction(state, detail, draft)
+            }),
+          }),
+          ui.button({
+            key: `draft-submit:${draft.sessionID}`,
+            text: `提交审查（${eventLabel}）`,
+            icon: "check",
+            size: "small",
+            variant: "contrast",
+            disabled: busy,
+            loading: state.action === "reviewSubmit",
+            onPress: view.Handler(() => {
+              void submitDraftAction(state, detail, draft)
+            }),
+          }),
         ]),
       ],
     )
@@ -3625,7 +4635,11 @@ export default plugin.defineWindow((ctx) => {
     const sections: UiNode[] = []
     sections.push(
       ui.row({ key: "title", w: "full", gap: 6, align: "center", wrap: true }, [
-        ui.badge({ text: githubStateLabel(item.state, item.draft), variant: githubStateVariant(item.state, item.draft) }),
+        ui.badge({
+          text: githubStateLabel(item.state, item.draft, item.reason),
+          variant: githubStateVariant(item.state, item.draft),
+          help: item.reason ? `关闭原因：${item.reason}` : undefined,
+        }),
         item.kind === "pr" && item.draft ? ui.badge({ text: "草稿", variant: "neutral" }) : null,
         ui.text(item.title || "(无标题)", { size: 14, weight: "semibold", color: "text-strong", grow: 1, wrap: true }),
       ]),
@@ -3640,13 +4654,16 @@ export default plugin.defineWindow((ctx) => {
     if (item.labels.length > 0 || item.assignees.length > 0) {
       sections.push(
         ui.row({ key: "tags", w: "full", gap: 5, align: "center", wrap: true }, [
-          ...item.labels.map((label) => ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle" })),
+          ...item.labels.map((label) =>
+            ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle", help: label.color ? `#${label.color}` : undefined }),
+          ),
           ...(item.assignees.length > 0
             ? [ui.text(`指派人：${item.assignees.join(", ")}`, { key: "assignees", size: 11, color: "text-weak" }) as UiNode]
             : []),
         ]),
       )
     }
+    const canToggle = !item.can || (item.state === "OPEN" ? item.can.close : item.can.reopen)
     const itemActions: UiNode[] = []
     if (item.kind === "pr" && item.state === "OPEN") {
       itemActions.push(
@@ -3687,7 +4704,8 @@ export default plugin.defineWindow((ctx) => {
           icon: item.state === "OPEN" ? "close" : "reset",
           size: "small",
           variant: item.state === "OPEN" ? "ghost" : "neutral",
-          disabled: busy,
+          help: canToggle ? undefined : "当前 GitHub 账号无权执行此操作",
+          disabled: busy || !canToggle,
           loading: state.action === "closeItem" || state.action === "reopenItem",
           onPress: view.Handler(() => {
             void closeOrReopenItem(state)
@@ -3716,19 +4734,41 @@ export default plugin.defineWindow((ctx) => {
 
     if (item.pr) {
       const pr = item.pr
-      const checks = pr.checks.slice(0, 15).map((check) =>
-        ui.row({ key: `check:${check.name}`, w: "full", gap: 6, align: "center" }, [
-          ui.badge({ text: checkLabel(check.state), variant: checkVariant(check.state) }),
-          ui.text(check.name, { size: 11, color: "text-base", grow: 1, truncate: true, wrap: false }),
-        ]),
+      const checks = pr.checks.slice(0, 15).map((check, index) =>
+        ui.row(
+          {
+            key: `check:${index}:${check.name}`,
+            w: "full",
+            gap: 6,
+            align: "center",
+            radius: 4,
+            ...(check.url ? { hover: "surface-hover", onPress: () => System.OpenExternal(check.url!) } : {}),
+          },
+          [
+            ui.badge({ text: checkLabel(check.state), variant: checkVariant(check.state) }),
+            ui.text(check.name, { size: 11, color: "text-base", grow: 1, truncate: true, wrap: false }),
+            ...(check.url ? [ui.icon("square-arrow-top-right", { size: 11, color: "text-weaker" }) as UiNode] : []),
+          ],
+        ),
       )
       const prChildren: UiNode[] = [
         ui.text(
           `${pr.head} → ${pr.base} · +${pr.additions} -${pr.deletions} · ${pr.files} 个文件` +
+            (pr.sha ? ` · head ${pr.sha.slice(0, 7)}` : "") +
             (pr.review ? ` · 审查：${pr.review}` : "") +
             (pr.mergeable && pr.mergeable !== "UNKNOWN" ? ` · 可合并：${pr.mergeable}` : ""),
           { key: "pr-meta", size: 11, color: "text-weak", wrap: true },
         ),
+        ...(pr.cross
+          ? [
+              ui.badge({
+                key: "pr-cross",
+                text: "来自 fork 的 PR",
+                variant: "warning",
+                help: "PR 的 head 分支位于 fork 仓库，不是本地同名分支",
+              }) as UiNode,
+            ]
+          : []),
         ...(pr.requested.length > 0
           ? [ui.text(`请求审查：${pr.requested.join(", ")}`, { key: "pr-requested", size: 11, color: "text-weak", wrap: true }) as UiNode]
           : []),
@@ -3780,7 +4820,8 @@ export default plugin.defineWindow((ctx) => {
             icon: "check",
             size: "small",
             variant: "contrast",
-            disabled: busy,
+            help: item.can?.merge === false ? "当前 GitHub 账号无权合并此 PR" : undefined,
+            disabled: busy || item.can?.merge === false,
             loading: state.action === "mergePr",
             onPress: view.Handler(() => {
               void mergePullRequestAction(state)
@@ -3869,28 +4910,43 @@ export default plugin.defineWindow((ctx) => {
             ),
             ...(selected
               ? [
-                  ui.box(
-                    {
-                      key: `prfile-patch:${file.path}`,
-                      w: "full",
-                      ml: 16,
-                      px: 10,
-                      py: 8,
-                      fill: "bg-weak",
-                      border: "border-weak",
-                      borderWidth: 1,
-                      radius: 6,
-                    },
-                    [
-                      ui.text(file.patch ? clipDiff(file.patch) : "(没有可显示的补丁)", {
-                        size: 10,
-                        mono: true,
-                        color: "text-base",
-                        wrap: true,
-                        selectable: true,
+                  ui.col({ key: `prfile-patch:${file.path}`, w: "full", ml: 16, gap: 4 }, [
+                    ui.box(
+                      {
+                        key: "prfile-patch-text",
+                        w: "full",
+                        px: 10,
+                        py: 8,
+                        fill: "bg-weak",
+                        border: "border-weak",
+                        borderWidth: 1,
+                        radius: 6,
+                      },
+                      [
+                        ui.text(file.patch ? clipDiff(file.patch) : "(没有可显示的补丁)", {
+                          size: 10,
+                          mono: true,
+                          color: "text-base",
+                          wrap: true,
+                          selectable: true,
+                        }),
+                      ],
+                    ),
+                    ui.row({ key: "prfile-patch-actions", w: "full", gap: 6, align: "center", justify: "end" }, [
+                      ui.button({
+                        key: `prfile-comment:${file.path}`,
+                        text: "添加行内评论",
+                        icon: "comment",
+                        size: "small",
+                        variant: "ghost",
+                        help: "在审查草稿中添加行内评论（提交草稿时一并发送到 GitHub）",
+                        disabled: busy || !item.pr,
+                        onPress: view.Handler(() => {
+                          void addDraftCommentAction(state, detail, file.path)
+                        }),
                       }),
-                    ],
-                  ) as UiNode,
+                    ]),
+                  ]) as UiNode,
                 ]
               : []),
           ]),
@@ -3903,11 +4959,21 @@ export default plugin.defineWindow((ctx) => {
     if (item.kind === "pr") {
       const reviews = detail.reviews
       sections.push(
-        ui.row({ key: "pr-reviews-title", w: "full", gap: 6, align: "center" }, [
+        ui.row({ key: "pr-reviews-title", w: "full", gap: 6, align: "center", wrap: true }, [
           ui.text(
             `审查与讨论${reviews ? `（${reviews.reviews.length} 条审查 / ${reviews.threads.length} 个讨论）` : ""}`,
             { size: 12, weight: "semibold", color: "text-weak" },
           ),
+          ...(reviews?.mine
+            ? [
+                ui.badge({
+                  key: "reviews-mine",
+                  text: "我的 PR",
+                  variant: "subtle",
+                  help: "这是你创建的 PR：GitHub 不允许通过或请求修改自己的 PR",
+                }) as UiNode,
+              ]
+            : []),
           ...(detail.reviewsLoading ? [ui.loader({ key: "reviews-loader", size: 12 }) as UiNode] : []),
         ]),
       )
@@ -3945,14 +5011,17 @@ export default plugin.defineWindow((ctx) => {
             ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
               ui.badge({ text: thread.resolved ? "已解决" : "未解决", variant: thread.resolved ? "success" : "warning" }),
               ...(thread.outdated ? [ui.badge({ key: "outdated", text: "已过期", variant: "neutral" }) as UiNode] : []),
-              ui.text(`${thread.path}${thread.line ? `:${thread.line}` : ""}`, {
-                size: 11,
-                mono: true,
-                grow: 1,
-                shrink: true,
-                truncate: true,
-                wrap: false,
-              }),
+              ui.text(
+                `${thread.path}${thread.line ? `:${thread.line}` : ""}${thread.side ? `（${thread.side === "LEFT" ? "旧行" : "新行"}）` : ""}`,
+                {
+                  size: 11,
+                  mono: true,
+                  grow: 1,
+                  shrink: true,
+                  truncate: true,
+                  wrap: false,
+                },
+              ),
               ui.button({
                 key: `thread-reply:${thread.id}`,
                 text: "回复",
@@ -3989,6 +5058,32 @@ export default plugin.defineWindow((ctx) => {
                     wrap: false,
                   }),
                   ui.text(comment.body, { size: 12, color: "text-base", wrap: true, selectable: true }),
+                  ...(comment.hunk?.trim()
+                    ? [
+                        ui.box(
+                          {
+                            key: "hunk",
+                            w: "full",
+                            px: 6,
+                            py: 4,
+                            mt: 2,
+                            fill: "bg-weak",
+                            border: "border-weak",
+                            borderWidth: 1,
+                            radius: 4,
+                          },
+                          [
+                            ui.text(clipDiff(comment.hunk), {
+                              size: 10,
+                              mono: true,
+                              color: "text-weak",
+                              wrap: true,
+                              selectable: true,
+                            }),
+                          ],
+                        ) as UiNode,
+                      ]
+                    : []),
                 ],
               ),
             )
@@ -4010,6 +5105,38 @@ export default plugin.defineWindow((ctx) => {
             ),
           )
         }
+      }
+      const drafts = detail.drafts ?? []
+      if (detail.draftsError || detail.draftsLoading || drafts.length > 0) {
+        sections.push(
+          ui.row({ key: "drafts-title", w: "full", gap: 6, align: "center", wrap: true }, [
+            ui.text(`审查草稿（${drafts.length}）`, { size: 12, weight: "semibold", color: "text-weak" }),
+            ...(detail.draftsLoading ? [ui.loader({ key: "drafts-loader", size: 12 }) as UiNode] : []),
+            ui.spacer({ grow: 1 }),
+            ui.button({
+              key: "draft-add-global",
+              text: "添加行内评论",
+              icon: "plus",
+              size: "small",
+              variant: "ghost",
+              help: "在草稿审查中添加行内评论（提交草稿时发送到 GitHub）",
+              disabled: busy || !item.pr,
+              onPress: view.Handler(() => {
+                void addDraftCommentAction(state, detail)
+              }),
+            }),
+          ]),
+        )
+        if (detail.draftsError) {
+          sections.push(
+            ui.box({ key: "drafts-error", w: "full" }, [
+              buildGithubErrorRow(view, `读取审查草稿失败：${detail.draftsError}`, () => {
+                void reloadDrafts(state, detail)
+              }),
+            ]),
+          )
+        }
+        for (const draft of drafts) sections.push(draftReviewCard(view, state, detail, draft, busy))
       }
       const reviewEvent = detail.reviewEvent ?? "COMMENT"
       sections.push(
@@ -4118,13 +5245,17 @@ export default plugin.defineWindow((ctx) => {
             }),
             ui.text(relativeIso(run.created), { size: 10, color: "text-weaker" }),
           ]),
-          ui.text(`${run.workflow ?? ""} · ${run.event ?? ""} · ${run.branch ?? ""} · ${run.sha?.slice(0, 7) ?? ""}`, {
-            size: 10,
-            color: "text-weaker",
-            mono: true,
-            truncate: true,
-            wrap: false,
-          }),
+          ui.text(
+            `${run.workflow || "workflow"} · ${run.event || "event"} · ${run.branch || "branch"} · ${run.sha?.slice(0, 7) ?? ""}` +
+              (run.attempt > 1 ? ` · 第 ${run.attempt} 次尝试` : ""),
+            {
+              size: 10,
+              color: "text-weaker",
+              mono: true,
+              truncate: true,
+              wrap: false,
+            },
+          ),
           ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
             ui.button({
               key: `ci-details:${run.id}`,
@@ -4207,6 +5338,7 @@ export default plugin.defineWindow((ctx) => {
             const log = detail.logs?.[job.id]
             const logLoading = detail.logLoading?.[job.id]
             const logError = detail.logError?.[job.id]
+            const duration = jobDurationLabel(job)
             const jobChildren: UiNode[] = [
               ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
                 ui.badge({ text: job.conclusion || job.status || "unknown", variant: ciJobVariant(job) }),
@@ -4218,6 +5350,7 @@ export default plugin.defineWindow((ctx) => {
                   truncate: true,
                   wrap: false,
                 }),
+                ...(duration ? [ui.text(duration, { key: "job-duration", size: 10, color: "text-weaker", shrink: false }) as UiNode] : []),
                 ui.button({
                   key: `job-log:${job.id}`,
                   text: "查看日志",
@@ -4374,6 +5507,233 @@ export default plugin.defineWindow((ctx) => {
     ])
   }
 
+  function inboxEntryRow(state: State, sectionName: string, entry: InboxEntry, index: number): UiNode {
+    const busy = !!state.action || state.refreshing
+    return ui.row(
+      {
+        key: `inbox:${sectionName}:${entry.repo}#${entry.number ?? "x"}:${index}`,
+        w: "full",
+        px: 10,
+        py: 6,
+        gap: 8,
+        align: "center",
+        hover: "surface-hover",
+        radius: 6,
+        onPress: () => {
+          if (!busy) void openInboxEntry(state, entry)
+        },
+      },
+      [
+        ui.icon(entry.kind === "pr" ? "review" : entry.kind === "issue" ? "bubble-5" : "notifications", {
+          size: 14,
+          color: entry.unread ? "accent" : "text-weak",
+        }),
+        ui.col({ grow: 1, shrink: true, gap: 2 }, [
+          ui.row({ w: "full", gap: 6, align: "center" }, [
+            ...(entry.unread ? [ui.badge({ key: "unread", text: "未读", variant: "accent" }) as UiNode] : []),
+            ui.badge({ text: inboxReasonLabel(entry.reason), variant: "subtle" }),
+            ui.text(entry.title || "(无标题)", {
+              size: 12,
+              weight: entry.unread ? "semibold" : "medium",
+              color: "text-strong",
+              grow: 1,
+              shrink: true,
+              truncate: true,
+              wrap: false,
+            }),
+          ]),
+          ui.text(`${entry.repo}${entry.number ? `#${entry.number}` : ""} · ${relativeIso(entry.updated)}`, {
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            wrap: false,
+          }),
+        ]),
+      ],
+    )
+  }
+
+  function buildInbox(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const inbox = state.inbox
+    const unread = inbox
+      ? [...inbox.notifications, ...inbox.reviews, ...inbox.assigned, ...inbox.authored].filter((item) => item.unread).length
+      : 0
+    const toolbar = ui.row(
+      { key: "inbox-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 6, align: "center", wrap: true },
+      [
+        ui.button({
+          key: "inbox-back",
+          text: "返回",
+          icon: "arrow-left",
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => {
+            state.inboxOpen = false
+            bump(state)
+          }),
+        }),
+        ui.icon("notifications", { size: 14, color: "text-weak" }),
+        ui.text("GitHub 收件箱", { size: 12, weight: "semibold", color: "text-strong" }),
+        ...(unread > 0 ? [ui.badge({ key: "inbox-unread", text: `未读 ${unread}`, variant: "accent" }) as UiNode] : []),
+        ...(state.inboxLoading ? [ui.loader({ key: "inbox-loader", size: 12 }) as UiNode] : []),
+        ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "inbox-read-all",
+          text: "全部标为已读",
+          icon: "check",
+          size: "small",
+          variant: "ghost",
+          disabled: busy || unread === 0,
+          onPress: view.Handler(() => {
+            void markAllInboxRead(state)
+          }),
+        }),
+        ui.iconButton({
+          key: "inbox-refresh",
+          icon: "refresh",
+          label: "刷新收件箱",
+          help: "重新读取 GitHub 通知",
+          size: "small",
+          variant: "ghost",
+          disabled: state.inboxLoading || busy,
+          onPress: view.Handler(() => {
+            void loadInbox(state, true)
+          }),
+        }),
+      ],
+    )
+    if (!inbox && state.inboxLoading) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("clock", "读取 GitHub 通知…")])
+    }
+    if (!inbox && state.inboxError) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        ui.box({ w: "full", px: 8, pt: 6 }, [
+          buildGithubErrorRow(view, `读取 GitHub 通知失败：${state.inboxError}`, () => {
+            void loadInbox(state, true)
+          }),
+        ]),
+      ])
+    }
+    const sections: UiNode[] = []
+    if (state.inboxError) {
+      sections.push(
+        ui.box({ key: "inbox-error", w: "full" }, [
+          buildGithubErrorRow(view, `刷新收件箱失败：${state.inboxError}`, () => {
+            void loadInbox(state, true)
+          }),
+        ]),
+      )
+    }
+    const groups: { id: string; title: string; items: InboxEntry[] }[] = [
+      { id: "notifications", title: "通知", items: inbox?.notifications ?? [] },
+      { id: "reviews", title: "待我审查", items: inbox?.reviews ?? [] },
+      { id: "assigned", title: "指派给我", items: inbox?.assigned ?? [] },
+      { id: "authored", title: "我发起的 PR", items: inbox?.authored ?? [] },
+    ]
+    let total = 0
+    for (const group of groups) {
+      total += group.items.length
+      if (group.items.length === 0) continue
+      sections.push(
+        ui.row({ key: `inbox-group:${group.id}`, w: "full", px: 6, pt: 8, pb: 2, gap: 6, align: "center" }, [
+          ui.text(group.title, { size: 11, weight: "semibold", color: "text-weak" }),
+          ui.badge({ text: String(group.items.length), variant: "subtle", mono: true }),
+        ]),
+      )
+      group.items.slice(0, 30).forEach((entry, index) => sections.push(inboxEntryRow(state, group.id, entry, index)))
+      if (group.items.length > 30) {
+        sections.push(
+          ui.text(`… 其余 ${group.items.length - 30} 条`, { key: `inbox-more:${group.id}`, size: 10, color: "text-weaker" }),
+        )
+      }
+    }
+    if (total === 0 && !state.inboxError) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("notifications", "收件箱是空的")])
+    }
+    return ui.col({ w: "full", grow: 1, gap: 0 }, [
+      toolbar,
+      ui.col({ key: "inbox-scroll", w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 4 }, sections),
+    ])
+  }
+
+  function buildPrForm(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const branch = state.overview?.branch ?? "(游离 HEAD)"
+    return ui.col({ key: "pr-form", w: "full", grow: 1, scrollY: true, px: 10, py: 8, gap: 8 }, [
+      ui.text("新建 Pull Request", { size: 13, weight: "semibold", color: "text-strong" }),
+      ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.text(`${branch} → ${state.prFormBase ?? ""}`, { size: 11, color: "text-weak", mono: true, grow: 1 }),
+        ...(state.prDefaultsLoading ? [ui.loader({ key: "pr-defaults-loader", size: 12 }) as UiNode] : []),
+        ui.button({
+          key: "pr-base-change",
+          text: "更改目标分支",
+          icon: "branch",
+          size: "small",
+          variant: "ghost",
+          disabled: busy || state.prDefaultsLoading === true,
+          onPress: view.Handler(() => {
+            void changePrBaseAction(state)
+          }),
+        }),
+      ]),
+      ui.field({
+        key: "pr-title",
+        editor: prTitleEditor,
+        w: "full",
+        placeholder: "标题（必填）",
+        disabled: busy,
+      }),
+      ui.field({
+        key: "pr-body",
+        editor: prBodyEditor,
+        w: "full",
+        minH: 140,
+        maxH: 320,
+        multiline: true,
+        placeholder: "描述内容（可选，已自动填入提交摘要/PR 模板）",
+        disabled: busy,
+      }),
+      ui.checkbox({
+        key: "pr-draft",
+        text: "创建为草稿 PR",
+        checked: !!state.prFormDraft,
+        disabled: busy,
+        onChange: view.Handler((event) => {
+          state.prFormDraft = event.checked === true
+          bump(state)
+        }),
+      }),
+      ui.row({ w: "full", gap: 6, align: "center" }, [
+        ui.button({
+          key: "pr-create-submit",
+          text: "创建 PR",
+          icon: "check",
+          size: "small",
+          variant: "contrast",
+          disabled: busy,
+          loading: state.action === "createPr",
+          onPress: view.Handler(() => {
+            void createPrAction(state)
+          }),
+        }),
+        ui.button({
+          key: "pr-create-cancel",
+          text: "取消",
+          icon: "close",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: view.Handler(() => {
+            state.prFormOpen = false
+            bump(state)
+          }),
+        }),
+      ]),
+    ])
+  }
+
   function buildPulls(view: View, state: State): UiNode {
     if (state.detail && state.detail.kind === "pr") return buildGithubDetail(view, state, state.detail)
     if (state.pullSearch) return buildSearchView(view, state, "pulls")
@@ -4387,6 +5747,18 @@ export default plugin.defineWindow((ctx) => {
           ? [ui.badge({ key: "pulls-count", text: String(data?.items.length), variant: "subtle", mono: true }) as UiNode]
           : []),
         ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "pulls-new",
+          text: "新建 PR",
+          icon: "plus",
+          size: "small",
+          variant: "ghost",
+          help: "从当前分支向目标分支创建 Pull Request（自动填入提交摘要/PR 模板）",
+          disabled: !!state.action || state.refreshing || state.prDefaultsLoading === true,
+          onPress: view.Handler(() => {
+            void openPrForm(state)
+          }),
+        }),
         ui.button({
           key: "pulls-search",
           text: "搜索",
@@ -4411,6 +5783,9 @@ export default plugin.defineWindow((ctx) => {
         }),
       ],
     )
+    if (state.prFormOpen) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, buildPrForm(view, state)])
+    }
     if (!data && state.pullsLoading) {
       return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("clock", "读取 Pull Requests…")])
     }
@@ -4569,7 +5944,7 @@ export default plugin.defineWindow((ctx) => {
   function buildSearchRow(state: State, item: SearchItem): UiNode {
     const kindLabel = item.kind === "pr" ? "PR" : "Issue"
     const labels = item.labels.slice(0, 4).map((label) =>
-      ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle" }),
+      ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle", help: label.color ? `#${label.color}` : undefined }),
     )
     const meta = [
       `#${item.number}`,
@@ -4599,7 +5974,12 @@ export default plugin.defineWindow((ctx) => {
         }),
         ui.col({ grow: 1, shrink: true, gap: 2 }, [
           ui.row({ w: "full", gap: 6, align: "center" }, [
-            ui.badge({ text: githubStateLabel(item.state, item.draft), variant: githubStateVariant(item.state, item.draft) }),
+            ui.badge({
+              key: "search-state",
+              text: githubStateLabel(item.state, item.draft, item.reason),
+              variant: githubStateVariant(item.state, item.draft),
+              help: item.reason ? `关闭原因：${item.reason}` : undefined,
+            }),
             ui.badge({ text: kindLabel, variant: "subtle" }),
             ui.text(item.title || "(无标题)", {
               size: 12,
@@ -5195,6 +6575,8 @@ export default plugin.defineWindow((ctx) => {
         : messageBox("github", "打开 Git 面板以读取仓库信息")
     } else if (state.overview === null) {
       content = messageBox("folder", `当前目录不在 Git 仓库中：\n${props.directory}`)
+    } else if (state.inboxOpen && githubEnabled()) {
+      content = buildInbox(view, state)
     } else if (state.tab === "changes") {
       content = buildChanges(view, state)
     } else if (state.tab === "history") {

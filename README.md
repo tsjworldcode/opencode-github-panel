@@ -30,14 +30,37 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   Pull Request list and detail page (state, draft, branch/diff stats, requested reviewers, checks, body, comments,
   open in browser) and Issue list with Open / Closed / All filter and detail page. Requires `gh` installed and logged
   in (`gh auth login`) and a GitHub remote. The toggle is persisted in the plugin `prefs` store.
-- **PR detail — files, reviews, merge, CI**: changed files with per-file additions/deletions and expandable patches;
-  reviews and review threads (reply, mark resolved/reopen); submit a review as comment, approve or request changes;
-  merge with merge/squash/rebase and optional branch deletion; toggle draft, check out the PR branch, close/reopen and
-  comment. When `gh` reports checks, the PR detail loads workflow runs: expand a run to see jobs and steps, view a
-  job's last 300 log lines, rerun failed jobs or the whole run, cancel an active run, or open it on GitHub.
+- **PR list & create form**: the PR toolbar has a New PR button that pre-fills the title/body from `prDefaults`
+  (commit subjects and PR template), lets you change the base branch, mark it as a draft, and creates the PR via
+  `createPr` after confirmation (pushes the branch first when needed) then opens the new PR detail. Each PR row
+  shows state/draft, branch → base and check badge; closed/merged PRs and other authors' PRs remain reachable via
+  Search.
+- **PR detail — files, reviews, drafts, merge, CI**: changed files with per-file additions/deletions and expandable
+  patches; reviews and review threads (reply, mark resolved/reopen) with inline comment hunks, side and line numbers;
+  the PR's own badge when you authored it; submit a review as comment, approve or request changes; merge with
+  merge/squash/rebase and optional branch deletion; toggle draft, check out the PR branch, close/reopen and comment.
+  Shows the head SHA, fork-PR badge, issue close reason (completed / not_planned / duplicate), label color tooltips,
+  clickable check rows (`Check.url`), and respects GitHub's `can` permissions (close/reopen/merge buttons disabled when
+  not allowed). When `gh` reports checks, CI runs show attempt number, jobs with duration, expandable steps, the last
+  300 log lines per job, rerun failed/all, cancel active runs, and open on GitHub.
+- **Draft reviews & inline comments**: PR detail loads the session's review drafts (`reviewDrafts`). Expand a changed
+  file and click Add inline comment (or use the draft section's picker) to choose a file, RIGHT/LEFT side and a valid
+  diff line; the line prompt lists valid line numbers parsed from the patch. Draft cards let you edit the summary,
+  change the verdict (COMMENT / APPROVE / REQUEST_CHANGES), edit or remove comments, discard the draft
+  (`reviewDiscard`), and submit it (`reviewSubmit`); when the PR head moved and comments would move into the summary,
+  a second confirmation resubmits with `force`. Nothing reaches GitHub until submission.
 - **Issues — write actions**: create an Issue (title + body) from the Issues toolbar; comment, close (with
   completed / not_planned / duplicate reason), reopen, and edit title, body, labels, assignees or milestone from the
   detail `…` menu.
+- **Unpushed commits (`outgoing`)**: whenever the Changes/History tab refreshes, a compact section lists commits not
+  on any remote yet plus how far the branch is ahead of its base, with a Push button; commits in History rows carry an
+  `未推送` badge.
+- **Branch PR badges (`branchPulls`)**: local branch rows in the Branches tab show clickable chips for their pull
+  requests (open `PR #N`, draft `草稿 #N`, `已合并 #N`, `已关闭 #N`); the header shows a current-branch PR button
+  (`PR #N`) when one is open. Clicking either opens the PR detail directly.
+- **GitHub inbox**: a header bell/通知 button shows the unread count from `inbox` (notifications, review requests,
+  assigned issues, authored PRs); clicking opens the inbox view with sections, unread badges, per-entry mark-read +
+  open detail (or browser fallback), refresh, and “全部标为已读” (`markRead`).
 - **Search & pagination**: PR and Issue toolbars have a Search button (prompt accepts GitHub search qualifiers,
   excluding `repo:` / `is:pr` / `is:issue`); results show the total and load more pages with the server cursor.
 - **Agent approval tab (`审批`)**: reads the current session's Agent GitHub actions via `agentActions` and shows the
