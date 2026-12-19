@@ -13,7 +13,7 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   Abort (Abort asks for confirmation) above the tabs.
 - **Changes**: grouped conflicted, staged and unstaged files with per-file and bulk Stage / Unstage / Mark resolved
   actions; the commit box supports commit staged, commit all, and amend (with confirmation when amending a pushed
-  commit); clicking a file opens a native syntax-highlighted unified diff (`ui.diffView`); very long patches over
+  commit) and stays visible even when the working tree is clean so the last commit can be amended from there; clicking a file opens a native syntax-highlighted unified diff (`ui.diffView`); very long patches over
   1500 lines fall back to a plain text preview with an expand-all toggle.
 - **History**: topo-ordered commit list with lane graph, refs, author/time and expandable commit details (files/body);
   scopes: current branch, local, or all.

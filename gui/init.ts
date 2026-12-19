@@ -265,6 +265,12 @@ export default plugin.defineWindow((ctx) => {
   const states = new Map<string, State>()
   let chromeVersion = 0
 
+  // 输入提交说明时宿主不会自动重绘面板：监听编辑器变化，刷新面板以同步文字、占位符与按钮状态。
+  commitEditor.Changed.Connect(() => {
+    for (const state of states.values()) state.version++
+    redraw.Fire()
+  })
+
   function setDiffDoc(state: State, text: string | undefined) {
     state.diffDoc?.Close()
     state.diffDoc = undefined
@@ -955,9 +961,6 @@ export default plugin.defineWindow((ctx) => {
     const overview = state.overview
     if (!overview) return messageBox("folder", "当前会话目录不在 Git 仓库中")
     const entries = fileEntries(overview)
-    if (entries.length === 0) {
-      return messageBox("circle-check", "工作区干净，没有待处理的变更")
-    }
     const busy = !!state.action || state.refreshing
     const stagedCount = entries.filter((entry) => entry.section === "staged").length
 
@@ -1179,10 +1182,13 @@ export default plugin.defineWindow((ctx) => {
         minH: 52,
         maxH: 140,
         multiline: true,
-        placeholder: "提交说明（必填）；Ctrl/Cmd+Enter 提交已暂存",
+        placeholder:
+          entries.length === 0
+            ? "工作区干净；可填写新的提交说明后点「修改上次提交」"
+            : "提交说明（必填）；Ctrl/Cmd+Enter 提交已暂存",
         disabled: busy,
         onSubmit: view.Handler(() => {
-          void commitChanges(state, stagedCount > 0 ? "staged" : "all")
+          void commitChanges(state, stagedCount > 0 ? "staged" : entries.length > 0 ? "all" : "amend")
         }),
       }),
       ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
@@ -1204,7 +1210,7 @@ export default plugin.defineWindow((ctx) => {
           icon: "checklist",
           size: "small",
           variant: "neutral",
-          disabled: busy,
+          disabled: busy || entries.length === 0,
           loading: state.action === "commitAll",
           onPress: view.Handler(() => {
             void commitChanges(state, "all")
@@ -1225,6 +1231,16 @@ export default plugin.defineWindow((ctx) => {
         }),
       ]),
     ])
+
+    if (entries.length === 0) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        commitBox,
+        messageBox(
+          "circle-check",
+          overview.head ? "工作区干净，没有待处理的变更；可在上方填写新说明并修改上次提交" : "工作区干净，没有待处理的变更",
+        ),
+      ])
+    }
 
     return ui.col({ w: "full", grow: 1, gap: 0 }, [
       commitBox,
