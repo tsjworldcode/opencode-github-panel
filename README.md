@@ -9,10 +9,18 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
 
 - **Fetch / Pull / Push**: buttons in the panel header (requires the `server-write` capability); results and git errors
   show in a notice row and the repository state refreshes afterwards.
-- **Changes**: grouped conflicted, staged and unstaged files with inline unified diff previews.
+- **Conflict / operation bar**: when a merge, rebase, `git am`, cherry-pick or revert is in progress, shows Continue and
+  Abort (Abort asks for confirmation) above the tabs.
+- **Changes**: grouped conflicted, staged and unstaged files with per-file and bulk Stage / Unstage / Mark resolved
+  actions; the commit box supports commit staged, commit all, and amend (with confirmation when amending a pushed
+  commit); clicking a file opens a native syntax-highlighted unified diff (`ui.diffView`).
 - **History**: topo-ordered commit list with lane graph, refs, author/time and expandable commit details (files/body);
   scopes: current branch, local, or all.
-- **Branches**: current, local and remote branches with upstream, ahead/behind, last commit and worktree marker.
+- **Branches**: current, local and remote branches with upstream, ahead/behind, last commit and worktree marker; a
+  virtualized list; buttons to create a branch, switch/checkout (local or remote tracking), and delete a local branch
+  (asks before deletion and again before force-deleting an unmerged branch).
+- **Live refresh**: while the panel is visible it checks the repository overview every 5 seconds and only reloads
+  history/branches/diff when something actually changed.
 - **Left sidebar / session header entry**: a compact Git row in the session sidebar and a Git chip in the session
   header show the current session's branch and working-tree summary (changed files, ahead/behind, stash count);
   clicking opens the full Git panel on the right.

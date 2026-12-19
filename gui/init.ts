@@ -26,6 +26,23 @@ const ACTION_LABEL: Record<GitAction, string> = {
   push: "推送",
 }
 
+function operationLabel(operation: string): string {
+  switch (operation) {
+    case "merge":
+      return "合并"
+    case "rebase":
+      return "变基"
+    case "am":
+      return "应用补丁"
+    case "cherry-pick":
+      return "拣选提交"
+    case "revert":
+      return "回滚提交"
+    default:
+      return operation
+  }
+}
+
 const TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "changes", label: "变更", icon: "file-document" },
   { id: "history", label: "历史", icon: "branch" },
@@ -60,6 +77,19 @@ interface FileEntry {
   section: Section
 }
 
+interface BranchListRow {
+  key: string
+  kind: "header" | "branch"
+  title?: string
+  count?: number
+  branch?: Branch
+}
+
+function remoteLocalName(name: string): string {
+  const slash = name.indexOf("/")
+  return slash === -1 ? name : name.slice(slash + 1)
+}
+
 interface State {
   sessionId: string
   directory: string
@@ -72,7 +102,8 @@ interface State {
   scope: Scope
   version: number
   error?: string
-  action?: GitAction
+  action?: string
+  polling?: boolean
   notice?: Notice
   overview?: Overview | null
   commits: Commit[]
@@ -86,6 +117,7 @@ interface State {
   diffText?: string
   diffError?: string
   diffLoading: boolean
+  diffDoc?: DiffDocument
 }
 
 function createState(sessionId: string, directory: string): State {
@@ -225,9 +257,25 @@ export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
   const Sessions = ctx.GetService("Sessions")
   const Layout = ctx.GetService("Layout")
+  const Diff = ctx.GetService("Diff")
+  const Dialog = ctx.GetService("Dialog")
   const redraw = ctx.CreateSignal()
+  const commitEditor = ctx.CreateEditor("")
   const states = new Map<string, State>()
   let chromeVersion = 0
+
+  function setDiffDoc(state: State, text: string | undefined) {
+    state.diffDoc?.Close()
+    state.diffDoc = undefined
+    if (!text || !text.trim()) return
+    // 超长补丁退回纯文本预览，避免构造过大的原生 DiffDocument。
+    if (text.split(/\r?\n/).length > 1500) return
+    try {
+      state.diffDoc = Diff.FromPatch(text)
+    } catch {
+      state.diffDoc = undefined
+    }
+  }
 
   // 左侧会话栏入口没有 sessionId 参数，跟随当前路由会话重建。
   Sessions.RoutedChanged.Connect(() => {
@@ -285,6 +333,7 @@ export default plugin.defineWindow((ctx) => {
         state.branches = []
         updateGraph(state)
         state.selectedFile = undefined
+        setDiffDoc(state, undefined)
         state.diffText = undefined
         state.diffError = undefined
         state.diffLoading = false
@@ -317,9 +366,11 @@ export default plugin.defineWindow((ctx) => {
           state.diffText = diff ?? ""
           state.diffError = undefined
           state.diffLoading = false
+          setDiffDoc(state, state.diffText)
         }
       } else if (state.selectedFile) {
         state.selectedFile = undefined
+        setDiffDoc(state, undefined)
         state.diffText = undefined
         state.diffError = undefined
         state.diffLoading = false
@@ -357,30 +408,239 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  async function runGitAction(state: State, action: GitAction) {
-    if (state.action || state.refreshing) return
+  async function runOperation(
+    state: State,
+    id: string,
+    label: string,
+    work: (cwd: string) => Promise<unknown>,
+    successText?: string,
+  ): Promise<boolean> {
+    if (state.action || state.refreshing) return false
     const overview = state.overview
-    if (!overview) return
+    if (!overview) return false
     const cwd = state.cwd ?? overview.root ?? state.directory
-    state.action = action
+    state.action = id
     state.notice = undefined
     bump(state)
     let failure: string | undefined
     try {
-      if (action === "fetch") await call<unknown>(state, "fetch", { cwd })
-      else if (action === "pull") await call<unknown>(state, "pull", { cwd })
-      // 首次推送由服务端自动 `git push -u origin HEAD`，已有上游时普通推送（不带 force）。
-      else await call<unknown>(state, "push", { cwd, force: false })
+      await work(cwd)
     } catch (error) {
       failure = errorMessage(error)
     }
-    // 无论成功失败都刷新一次：拉取冲突或推送拒绝后，变更列表与 ahead/behind 需要同步。
+    // 无论成功失败都刷新一次：拉取冲突、切分支或提交后，各视图与 ahead/behind 需要同步。
     await refresh(state)
     state.action = undefined
     state.notice = failure
-      ? { tone: "danger", text: `${ACTION_LABEL[action]}失败：${failure}` }
-      : { tone: "success", text: `${ACTION_LABEL[action]}完成` }
+      ? { tone: "danger", text: `${label}失败：${failure}` }
+      : { tone: "success", text: successText ?? `${label}完成` }
     bump(state)
+    return !failure
+  }
+
+  async function runGitAction(state: State, action: GitAction) {
+    await runOperation(state, action, ACTION_LABEL[action], (cwd) => {
+      if (action === "fetch") return call<unknown>(state, "fetch", { cwd })
+      if (action === "pull") return call<unknown>(state, "pull", { cwd })
+      // 首次推送由服务端自动 `git push -u origin HEAD`，已有上游时普通推送（不带 force）。
+      return call<unknown>(state, "push", { cwd, force: false })
+    })
+  }
+
+  async function abortOperation(state: State, operation: string) {
+    if (state.action || state.refreshing) return
+    const label = operationLabel(operation)
+    const ok = await Dialog.ConfirmAsync({
+      title: `中止${label}？`,
+      body: "未完成的操作状态会被清理；工作区里已有的冲突和修改可能保留，请确认后再继续。",
+      confirmLabel: `中止${label}`,
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!ok) return
+    await runOperation(state, "abort", `中止${label}`, (cwd) => call<unknown>(state, "abort", { cwd }), `已中止${label}`)
+  }
+
+  async function continueOperation(state: State, operation: string) {
+    const label = operationLabel(operation)
+    await runOperation(state, "continue", `继续${label}`, (cwd) => call<unknown>(state, "continue", { cwd }), `${label}已继续完成`)
+  }
+
+  async function stageFiles(state: State, paths: string[], mode: "stage" | "unstage" | "resolve") {
+    if (paths.length === 0) return
+    const label = mode === "stage" ? "暂存" : mode === "unstage" ? "取消暂存" : "标记已解决"
+    const success = mode === "stage" ? "已暂存" : mode === "unstage" ? "已取消暂存" : "已标记为已解决"
+    await runOperation(
+      state,
+      mode,
+      label,
+      (cwd) => (mode === "unstage" ? call<unknown>(state, "unstage", { cwd, paths }) : call<unknown>(state, "stage", { cwd, paths })),
+      success,
+    )
+  }
+
+  async function commitChanges(state: State, mode: "staged" | "all" | "amend") {
+    if (state.action || state.refreshing) return
+    const overview = state.overview
+    if (!overview) return
+    const message = commitEditor.Text().trim()
+    const entries = fileEntries(overview)
+    const staged = entries.filter((entry) => entry.section === "staged")
+    if (mode === "staged" && staged.length === 0) {
+      state.notice = { tone: "danger", text: "没有已暂存的变更，请先暂存文件和使用「提交全部」" }
+      bump(state)
+      return
+    }
+    if (mode === "all" && entries.length === 0) {
+      state.notice = { tone: "danger", text: "工作区没有可提交的变更" }
+      bump(state)
+      return
+    }
+    if (!message && (mode !== "amend" || staged.length === 0)) {
+      state.notice = {
+        tone: "danger",
+        text: mode === "amend" ? "请输入新的提交说明，或先暂存要并入上次提交的变更" : "请输入提交说明",
+      }
+      bump(state)
+      commitEditor.Focus()
+      return
+    }
+    if (mode === "amend" && overview.upstream && overview.ahead === 0) {
+      const ok = await Dialog.ConfirmAsync({
+        title: "修改已经推送到远端的上次提交？",
+        body: "amend 会重写提交历史，之后需要强制推送才能与远端同步。",
+        confirmLabel: "仍要修改",
+        cancelLabel: "取消",
+        destructive: true,
+      })
+      if (!ok) return
+    }
+    const label = mode === "amend" ? "修改上次提交" : "提交"
+    const ok = await runOperation(
+      state,
+      mode === "amend" ? "amend" : mode === "all" ? "commitAll" : "commit",
+      label,
+      (cwd) => call<unknown>(state, "commit", { cwd, message, amend: mode === "amend", all: mode === "all" }),
+      mode === "amend" ? "已修改上次提交" : "提交完成",
+    )
+    if (ok) {
+      commitEditor.SetText("")
+      bump(state)
+    }
+  }
+
+  async function createBranchAction(state: State) {
+    if (state.action || state.refreshing) return
+    const name = await Dialog.PromptAsync({
+      title: "新建分支",
+      body: "从当前分支创建并立即切换",
+      placeholder: "分支名称",
+      confirmLabel: "创建",
+      cancelLabel: "取消",
+    })
+    const trimmed = name?.trim()
+    if (!trimmed) return
+    await runOperation(
+      state,
+      "createBranch",
+      `创建分支 ${trimmed}`,
+      (cwd) => call<unknown>(state, "createBranch", { cwd, name: trimmed, start: null, checkout: true }),
+      `已创建并切换到分支 ${trimmed}`,
+    )
+  }
+
+  async function checkoutBranchAction(state: State, branch: Branch) {
+    if (state.action || state.refreshing || branch.current) return
+    if (branch.worktree) {
+      state.notice = { tone: "danger", text: `分支 ${branch.name} 已在其它工作区检出：${branch.worktree}` }
+      bump(state)
+      return
+    }
+    if (!branch.remote) {
+      await runOperation(
+        state,
+        "checkout",
+        `切换到分支 ${branch.name}`,
+        (cwd) => call<unknown>(state, "checkout", { cwd, ref: branch.name, track: null }),
+        `已切换到分支 ${branch.name}`,
+      )
+      return
+    }
+    const local = branch.name.slice(branch.name.indexOf("/") + 1)
+    const exists = state.branches.some((item) => !item.remote && item.name === local)
+    await runOperation(
+      state,
+      "checkout",
+      `切换到分支 ${local}`,
+      (cwd) => call<unknown>(state, "checkout", { cwd, ref: local, track: exists ? null : branch.name }),
+      `已切换到分支 ${local}${exists ? "" : `（跟踪 ${branch.name}）`}`,
+    )
+  }
+
+  async function deleteBranchAction(state: State, branch: Branch) {
+    if (state.action || state.refreshing || branch.remote || branch.current || branch.worktree) return
+    const ok = await Dialog.ConfirmAsync({
+      title: `删除本地分支 ${branch.name}？`,
+      body: "只删除本地分支，不会删除远端分支；未完全合并的分支会被 git 拒绝，之后可选择强制删除。",
+      confirmLabel: "删除",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!ok) return
+    if (state.action || state.refreshing) return
+    const overview = state.overview
+    if (!overview) return
+    const cwd = state.cwd ?? overview.root ?? state.directory
+    state.action = "deleteBranch"
+    state.notice = undefined
+    bump(state)
+    let failure: string | undefined
+    let cancelled = false
+    try {
+      try {
+        await call<unknown>(state, "deleteBranch", { cwd, name: branch.name, force: false })
+      } catch (error) {
+        if (!/not fully merged/i.test(errorMessage(error))) throw error
+        const force = await Dialog.ConfirmAsync({
+          title: `强制删除未合并分支 ${branch.name}？`,
+          body: "该分支包含尚未合并到当前分支的提交，强制删除可能丢失这些提交。",
+          confirmLabel: "强制删除",
+          cancelLabel: "取消",
+          destructive: true,
+        })
+        if (!force) {
+          cancelled = true
+        } else {
+          await call<unknown>(state, "deleteBranch", { cwd, name: branch.name, force: true })
+        }
+      }
+    } catch (error) {
+      failure = errorMessage(error)
+    }
+    await refresh(state)
+    state.action = undefined
+    state.notice = failure
+      ? { tone: "danger", text: `删除分支 ${branch.name} 失败：${failure}` }
+      : cancelled
+        ? { tone: "success", text: `已取消删除分支 ${branch.name}` }
+        : { tone: "success", text: `已删除分支 ${branch.name}` }
+    bump(state)
+  }
+
+  async function pollState(state: State) {
+    if (state.polling || state.refreshing || state.action || !state.started || !state.overview) return
+    if (Date.now() - state.loadedAt < 4000) return
+    state.polling = true
+    try {
+      const next = (await call<Overview | null>(state, "overview", { cwd: state.cwd || state.directory })) ?? null
+      const changed = JSON.stringify(next) !== JSON.stringify(state.overview)
+      state.polling = false
+      if (changed && !state.action && !state.refreshing) await refresh(state, true)
+    } catch {
+      // 轮询失败保留旧数据，等下一次可见时重试。
+    } finally {
+      state.polling = false
+    }
   }
 
   async function loadDetails(state: State, hash: string) {
@@ -418,7 +678,10 @@ export default plugin.defineWindow((ctx) => {
         staged: entry.staged,
         untracked: entry.file.untracked,
       })
-      if (state.selectedFile === key) state.diffText = diff ?? ""
+      if (state.selectedFile === key) {
+        state.diffText = diff ?? ""
+        setDiffDoc(state, state.diffText)
+      }
     } catch (error) {
       if (state.selectedFile === key) state.diffError = errorMessage(error)
     } finally {
@@ -433,6 +696,7 @@ export default plugin.defineWindow((ctx) => {
     const key = entry.key
     if (state.selectedFile === key) {
       state.selectedFile = undefined
+      setDiffDoc(state, undefined)
       state.diffText = undefined
       state.diffError = undefined
       state.diffLoading = false
@@ -440,6 +704,7 @@ export default plugin.defineWindow((ctx) => {
       return
     }
     state.selectedFile = key
+    setDiffDoc(state, undefined)
     state.diffText = undefined
     state.diffError = undefined
     state.diffLoading = true
@@ -488,6 +753,7 @@ export default plugin.defineWindow((ctx) => {
     } else if (state.loading) {
       subtitle = "读取 Git 信息…"
     }
+    if (state.action) subtitle = `${subtitle} · 处理中…`
     return ui.col({ w: "full", px: 12, py: 8, gap: 6, fill: "surface-1" }, [
       ui.row({ w: "full", gap: 8, align: "center" }, [
         ui.icon("github", { size: 16, color: "text-weak" }),
@@ -633,6 +899,56 @@ export default plugin.defineWindow((ctx) => {
     )
   }
 
+  function buildOperationBar(view: View, state: State, operation: string): UiNode {
+    const busy = !!state.action || state.refreshing
+    const label = operationLabel(operation)
+    return ui.row(
+      {
+        key: "operation-bar",
+        w: "full",
+        px: 12,
+        py: 6,
+        gap: 8,
+        align: "center",
+        fill: "status-warning-bg",
+        radius: 6,
+      },
+      [
+        ui.icon("warning", { size: 14, color: "status-warning" }),
+        ui.text(`${label}进行中：解决冲突并暂存文件后点「继续」，或中止本次${label}。`, {
+          size: 11,
+          color: "text-base",
+          grow: 1,
+          wrap: true,
+        }),
+        ui.button({
+          key: "continue",
+          text: "继续",
+          icon: "check",
+          size: "small",
+          variant: "neutral",
+          disabled: busy,
+          loading: state.action === "continue",
+          onPress: view.Handler(() => {
+            void continueOperation(state, operation)
+          }),
+        }),
+        ui.button({
+          key: "abort",
+          text: "中止",
+          icon: "close",
+          size: "small",
+          variant: "danger",
+          disabled: busy,
+          loading: state.action === "abort",
+          onPress: view.Handler(() => {
+            void abortOperation(state, operation)
+          }),
+        }),
+      ],
+    )
+  }
+
   function buildChanges(view: View, state: State): UiNode {
     const overview = state.overview
     if (!overview) return messageBox("folder", "当前会话目录不在 Git 仓库中")
@@ -640,6 +956,8 @@ export default plugin.defineWindow((ctx) => {
     if (entries.length === 0) {
       return messageBox("circle-check", "工作区干净，没有待处理的变更")
     }
+    const busy = !!state.action || state.refreshing
+    const stagedCount = entries.filter((entry) => entry.section === "staged").length
 
     const buildFileRow = (entry: FileEntry): UiNode => {
       const status = fileStatus(entry.file, entry.section)
@@ -652,34 +970,85 @@ export default plugin.defineWindow((ctx) => {
             : entry.file.untracked
               ? "未跟踪"
               : "未暂存"
+      const actions: UiNode[] = []
+      if (entry.section === "staged") {
+        actions.push(
+          ui.iconButton({
+            key: `unstage:${entry.key}`,
+            icon: "minus",
+            label: "取消暂存",
+            help: "取消暂存此文件",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: () => {
+              void stageFiles(state, [entry.file.path], "unstage")
+            },
+          }),
+        )
+      } else if (entry.section === "unstaged") {
+        actions.push(
+          ui.iconButton({
+            key: `stage:${entry.key}`,
+            icon: "plus",
+            label: "暂存",
+            help: "暂存此文件",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: () => {
+              void stageFiles(state, [entry.file.path], "stage")
+            },
+          }),
+        )
+      } else {
+        actions.push(
+          ui.iconButton({
+            key: `resolve:${entry.key}`,
+            icon: "check",
+            label: "标记已解决",
+            help: "git add 标记该冲突文件已解决",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: () => {
+              void stageFiles(state, [entry.file.path], "resolve")
+            },
+          }),
+        )
+      }
       const children: UiNode[] = [
-        ui.row(
-          {
-            key: `row:${entry.key}`,
-            w: "full",
-            px: 10,
-            py: 5,
-            gap: 8,
-            align: "center",
-            radius: 6,
-            fill: selected ? "surface-selected" : undefined,
-            hover: "surface-hover",
-            onPress: () => selectFile(state, entry),
-          },
-          [
-            ui.badge({ text: status, variant: statusVariant(status), mono: true }),
-            ui.text(entry.file.origPath ? `${entry.file.origPath} → ${entry.file.path}` : entry.file.path, {
-              size: 12,
-              mono: true,
-              color: "text-base",
+        ui.row({ key: `rowwrap:${entry.key}`, w: "full", gap: 2, align: "center" }, [
+          ui.row(
+            {
+              key: `row:${entry.key}`,
               grow: 1,
               shrink: true,
-              truncate: true,
-              wrap: false,
-            }),
-            ui.text(label, { size: 11, color: "text-weaker" }),
-          ],
-        ),
+              px: 8,
+              py: 5,
+              gap: 8,
+              align: "center",
+              radius: 6,
+              fill: selected ? "surface-selected" : undefined,
+              hover: "surface-hover",
+              onPress: () => selectFile(state, entry),
+            },
+            [
+              ui.badge({ text: status, variant: statusVariant(status), mono: true }),
+              ui.text(entry.file.origPath ? `${entry.file.origPath} → ${entry.file.path}` : entry.file.path, {
+                size: 12,
+                mono: true,
+                color: "text-base",
+                grow: 1,
+                shrink: true,
+                truncate: true,
+                wrap: false,
+              }),
+              ui.text(label, { size: 11, color: "text-weaker" }),
+            ],
+          ),
+          ...actions,
+        ]),
       ]
       if (selected) {
         if (state.diffLoading) {
@@ -696,8 +1065,32 @@ export default plugin.defineWindow((ctx) => {
               [ui.text(state.diffError, { size: 11, color: "text-base", wrap: true, selectable: true })],
             ),
           )
+        } else if (!(state.diffText ?? "").trim()) {
+          children.push(
+            ui.box({ key: "diff-empty", w: "full", px: 10, py: 8, ml: 28 }, [
+              ui.text("(无文本差异)", { size: 11, color: "text-weaker" }),
+            ]),
+          )
+        } else if (state.diffDoc) {
+          const lineCount = (state.diffText ?? "").split(/\r?\n/).length
+          const height = Math.max(120, Math.min(460, lineCount * 18 + 28))
+          children.push(
+            ui.box(
+              {
+                key: "diff-body",
+                w: "full",
+                ml: 28,
+                mb: 6,
+                border: "border-weak",
+                borderWidth: 1,
+                radius: 6,
+                clip: true,
+              },
+              [ui.diffView({ key: "diff-view", w: "full", h: height, diff: state.diffDoc, mode: "unified" })],
+            ),
+          )
         } else {
-          const text = (state.diffText ?? "").trim() ? clipDiff(state.diffText ?? "") : "(无文本差异)"
+          const text = clipDiff(state.diffText ?? "")
           children.push(
             ui.box(
               {
@@ -729,15 +1122,95 @@ export default plugin.defineWindow((ctx) => {
     const nodes: UiNode[] = []
     for (const group of groups) {
       if (group.items.length === 0) continue
+      const bulkMode: "stage" | "unstage" | "resolve" =
+        group.section === "staged" ? "unstage" : group.section === "conflict" ? "resolve" : "stage"
+      const bulkText =
+        group.section === "staged" ? "全部取消暂存" : group.section === "conflict" ? "全部标记已解决" : "全部暂存"
+      const bulkIcon = group.section === "staged" ? "minus" : group.section === "conflict" ? "check" : "plus"
       nodes.push(
         ui.row({ key: `group:${group.section}`, w: "full", px: 6, pt: 8, pb: 2, gap: 6, align: "center" }, [
           ui.text(group.title, { size: 11, weight: "semibold", color: "text-weak" }),
           ui.badge({ text: String(group.items.length), variant: "subtle", mono: true }),
+          ui.spacer({ grow: 1 }),
+          ui.button({
+            key: `bulk:${group.section}`,
+            text: bulkText,
+            icon: bulkIcon,
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: () => {
+              void stageFiles(
+                state,
+                group.items.map((entry) => entry.file.path),
+                bulkMode,
+              )
+            },
+          }),
         ]),
       )
       for (const entry of group.items) nodes.push(buildFileRow(entry))
     }
-    return ui.col({ w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 2 }, nodes)
+
+    const commitBox = ui.col({ key: "commit-box", w: "full", gap: 6, px: 8, pt: 8, pb: 6, fill: "surface-1" }, [
+      ui.field({
+        key: "commit-message",
+        editor: commitEditor,
+        w: "full",
+        minH: 52,
+        maxH: 140,
+        multiline: true,
+        placeholder: "提交说明（必填）；Ctrl/Cmd+Enter 提交已暂存",
+        disabled: busy,
+        onSubmit: view.Handler(() => {
+          void commitChanges(state, stagedCount > 0 ? "staged" : "all")
+        }),
+      }),
+      ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.button({
+          key: "commit-staged",
+          text: "提交已暂存",
+          icon: "check",
+          size: "small",
+          variant: "contrast",
+          disabled: busy || stagedCount === 0,
+          loading: state.action === "commit",
+          onPress: view.Handler(() => {
+            void commitChanges(state, "staged")
+          }),
+        }),
+        ui.button({
+          key: "commit-all",
+          text: "提交全部",
+          icon: "checklist",
+          size: "small",
+          variant: "neutral",
+          disabled: busy,
+          loading: state.action === "commitAll",
+          onPress: view.Handler(() => {
+            void commitChanges(state, "all")
+          }),
+        }),
+        ui.button({
+          key: "commit-amend",
+          text: "修改上次提交",
+          icon: "edit",
+          size: "small",
+          variant: "ghost",
+          help: "git commit --amend（只包含已暂存内容；未填写说明时保留原提交说明）",
+          disabled: busy || !overview.head,
+          loading: state.action === "amend",
+          onPress: view.Handler(() => {
+            void commitChanges(state, "amend")
+          }),
+        }),
+      ]),
+    ])
+
+    return ui.col({ w: "full", grow: 1, gap: 0 }, [
+      commitBox,
+      ui.col({ key: "changes-list", w: "full", grow: 1, scrollY: true, px: 8, pt: 4, pb: 10, gap: 2 }, nodes),
+    ])
   }
 
   function buildCommitDetails(view: View, state: State, commit: Commit): UiNode {
@@ -929,7 +1402,8 @@ export default plugin.defineWindow((ctx) => {
     return ui.col({ w: "full", grow: 1, gap: 0 }, nodes)
   }
 
-  function buildBranchRow(branch: Branch, key: string): UiNode {
+  function buildBranchRow(state: State, branch: Branch, key: string): UiNode {
+    const busy = !!state.action || state.refreshing
     const meta: UiNode[] = []
     if (branch.current) meta.push(ui.badge({ key: "current", text: "当前", variant: "accent" }))
     if (branch.gone) meta.push(ui.badge({ key: "gone", text: "上游已删除", variant: "warning" }))
@@ -942,6 +1416,42 @@ export default plugin.defineWindow((ctx) => {
     ]
       .filter(Boolean)
       .join(" · ")
+    const actions: UiNode[] = []
+    if (!branch.current && !branch.worktree) {
+      actions.push(
+        ui.iconButton({
+          key: `checkout:${key}`,
+          icon: "enter",
+          label: branch.remote ? `检出 ${remoteLocalName(branch.name)}` : `切换到 ${branch.name}`,
+          help: branch.remote
+            ? `检出为本地分支 ${remoteLocalName(branch.name)} 并跟踪 ${branch.name}`
+            : `切换到分支 ${branch.name}`,
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: () => {
+            void checkoutBranchAction(state, branch)
+          },
+        }),
+      )
+    }
+    if (!branch.remote && !branch.current && !branch.worktree) {
+      actions.push(
+        ui.iconButton({
+          key: `delete:${key}`,
+          icon: "trash",
+          label: `删除分支 ${branch.name}`,
+          help: `删除本地分支 ${branch.name}`,
+          size: "small",
+          variant: "ghost",
+          color: "status-danger",
+          disabled: busy,
+          onPress: () => {
+            void deleteBranchAction(state, branch)
+          },
+        }),
+      )
+    }
     return ui.row(
       {
         key,
@@ -975,36 +1485,71 @@ export default plugin.defineWindow((ctx) => {
         ...(branch.worktree
           ? [ui.text("其它工作区", { size: 10, color: "text-weaker" }) as UiNode]
           : []),
+        ...actions,
       ],
     )
   }
 
   function buildBranches(view: View, state: State): UiNode {
     const branches = state.branches
+    const busy = !!state.action || state.refreshing
+    const toolbar = ui.row({ key: "branches-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 8, align: "center" }, [
+      ui.text(`共 ${branches.length} 个分支`, { size: 11, color: "text-weaker", grow: 1, truncate: true }),
+      ui.button({
+        key: "new-branch",
+        text: "新建分支",
+        icon: "branch-out",
+        size: "small",
+        variant: "ghost",
+        disabled: busy || !state.overview,
+        help: "从当前分支创建并立即切换（git switch -c）",
+        onPress: view.Handler(() => {
+          void createBranchAction(state)
+        }),
+      }),
+    ])
     if (branches.length === 0) {
-      return messageBox("branch-out", state.loading ? "读取分支信息…" : "没有分支信息")
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        messageBox("branch-out", state.loading ? "读取分支信息…" : "没有分支信息"),
+      ])
     }
     const locals = branches.filter((branch) => !branch.remote)
     const current = locals.filter((branch) => branch.current)
     const localOthers = locals.filter((branch) => !branch.current)
     const remotes = branches.filter((branch) => branch.remote)
-    const nodes: UiNode[] = []
+    const rows: BranchListRow[] = []
     const section = (title: string, id: string, items: Branch[]) => {
       if (items.length === 0) return
-      nodes.push(
-        ui.row({ key: `section:${id}`, w: "full", px: 6, pt: 8, pb: 2, gap: 6, align: "center" }, [
-          ui.text(title, { size: 11, weight: "semibold", color: "text-weak" }),
-          ui.badge({ text: String(items.length), variant: "subtle", mono: true }),
-        ]),
-      )
-      for (const branch of items) {
-        nodes.push(buildBranchRow(branch, `${id}:${branch.name}`))
-      }
+      rows.push({ key: `section:${id}`, kind: "header", title, count: items.length })
+      for (const branch of items) rows.push({ key: `${id}:${branch.name}`, kind: "branch", branch })
     }
     section("当前分支", "current", current)
     section("本地分支", "local", localOthers)
     section("远程分支", "remote", remotes)
-    return ui.col({ w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 2 }, nodes)
+    return ui.col({ w: "full", grow: 1, gap: 0 }, [
+      toolbar,
+      ui.virtualList({
+        key: "branches-list",
+        w: "full",
+        grow: 1,
+        count: rows.length,
+        estimatedRowHeight: 52,
+        version: `${state.version}:${state.branches.length}`,
+        rowKey: (index) => rows[index]?.key ?? String(index),
+        renderRow: (index) => {
+          const row = rows[index]
+          if (!row) return ui.box({})
+          if (row.kind === "header") {
+            return ui.row({ key: row.key, w: "full", px: 6, pt: 8, pb: 2, gap: 6, align: "center" }, [
+              ui.text(row.title ?? "", { size: 11, weight: "semibold", color: "text-weak" }),
+              ui.badge({ text: String(row.count ?? 0), variant: "subtle", mono: true }),
+            ])
+          }
+          return buildBranchRow(state, row.branch!, row.key)
+        },
+      }),
+    ])
   }
 
   function buildSidebar(view: View): UiNode {
@@ -1124,6 +1669,13 @@ export default plugin.defineWindow((ctx) => {
   function buildPanel(view: View, state: State, props: PanelProps): UiNode {
     const overviewLoaded = state.overview !== undefined
     const children: UiNode[] = [buildHeader(view, state)]
+    if (state.overview?.operation) {
+      children.push(
+        ui.box({ key: "operation-wrap", w: "full", px: 8, pt: 6 }, [
+          buildOperationBar(view, state, state.overview.operation),
+        ]),
+      )
+    }
     if (overviewLoaded) children.push(buildTabs(view, state))
     if (state.error && (overviewLoaded || !state.loading)) {
       children.push(ui.box({ w: "full", px: 8, pt: 6 }, [buildErrorRow(view, state, state.error)]))
@@ -1171,7 +1723,9 @@ export default plugin.defineWindow((ctx) => {
         ensureStarted(state)
         return
       }
-      if (!state.refreshing && !state.action && Date.now() - state.loadedAt > REFRESH_AFTER_MS) void refresh(state)
+      if (!state.refreshing && !state.polling && !state.action && Date.now() - state.loadedAt > REFRESH_AFTER_MS) {
+        void refresh(state)
+      }
     },
     render: (view, props) => {
       const state = stateFor(props)
@@ -1199,5 +1753,23 @@ export default plugin.defineWindow((ctx) => {
         `${chromeVersion}:${props.sessionId ?? ""}:${props.directory ?? ""}`,
         () => buildHeaderChip(view, props),
       ),
+  })
+
+  // 面板可见时每 5 秒轻量检查一次 overview；只有状态真的变化才全量刷新，减少常驻 git 调用。
+  const pollTimer = setInterval(() => {
+    for (const state of states.values()) {
+      if (!state.started || state.polling || state.refreshing || state.action) continue
+      const where = Layout.PanelState("main", state.sessionId)
+      if (where !== "visible" && where !== "selected") continue
+      void pollState(state)
+    }
+  }, 5000)
+
+  ctx.Disposing.Connect(() => {
+    clearInterval(pollTimer)
+    for (const state of states.values()) {
+      state.diffDoc?.Close()
+      state.diffDoc = undefined
+    }
   })
 })
