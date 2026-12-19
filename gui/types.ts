@@ -71,3 +71,91 @@ export interface Branch {
   subject: string
   worktree?: string
 }
+
+export interface Label {
+  name: string
+  color: string
+}
+
+export interface PullRequest {
+  number: number
+  title: string
+  state: "OPEN" | "CLOSED" | "MERGED"
+  draft: boolean
+  url: string
+  head: string
+  cross: boolean
+  base: string
+  author: string
+  review: string | null
+  checks: "success" | "failure" | "pending" | "none"
+  updated: string
+  sha?: string
+}
+
+export interface Pulls {
+  error: string | null
+  items: PullRequest[]
+}
+
+export interface Issue {
+  number: number
+  title: string
+  state: "OPEN" | "CLOSED"
+  url: string
+  author: string
+  labels: Label[]
+  assignees: string[]
+  updated: string
+}
+
+export interface Issues {
+  error: string | null
+  items: Issue[]
+}
+
+export interface ItemComment {
+  author: string
+  body: string
+  created: string
+}
+
+export interface Check {
+  name: string
+  state: "success" | "failure" | "pending" | "skipped"
+  url: string | null
+}
+
+export interface ItemDetail {
+  kind: "issue" | "pr"
+  repo: string
+  number: number
+  title: string
+  state: "OPEN" | "CLOSED" | "MERGED"
+  reason?: string
+  draft: boolean
+  url: string
+  author: string
+  body: string
+  labels: Label[]
+  assignees: string[]
+  milestone: string | null
+  created: string
+  updated: string
+  comments: ItemComment[]
+  pr: {
+    head: string
+    sha: string
+    requested: string[]
+    base: string
+    cross: boolean
+    additions: number
+    deletions: number
+    files: number
+    review: string | null
+    mergeable: string
+    checks: Check[]
+  } | null
+  links?: { repo: string; number: number }[]
+  can?: { close: boolean; reopen: boolean; merge: boolean }
+}

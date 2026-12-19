@@ -26,6 +26,10 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   branch into the current branch or rebase the current branch onto it.
 - **Live refresh**: while the panel is visible it checks the repository overview every 5 seconds and only reloads
   history/branches/diff when something actually changed.
+- **GitHub PR / Issue tabs** (on by default; toggle in Settings → Plugins → GitHub Panel or the header `…` menu):
+  Pull Request list and detail page (state, draft, branch/diff stats, requested reviewers, checks, body, comments,
+  open in browser) and Issue list with Open / Closed / All filter and detail page. Requires `gh` installed and logged
+  in (`gh auth login`) and a GitHub remote. The toggle is persisted in the plugin `prefs` store.
 - **Left sidebar / session header entry**: a compact Git row in the session sidebar and a Git chip in the session
   header show the current session's branch and working-tree summary (changed files, ahead/behind, stash count);
   clicking opens the full Git panel on the right.

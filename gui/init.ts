@@ -1,7 +1,7 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { layout, type GraphRow } from "./graph"
-import type { Branch, Commit, CommitDetails, FileChange, Overview, Ref } from "./types"
+import type { Branch, Commit, CommitDetails, FileChange, Issues, ItemDetail, Overview, Pulls, Ref } from "./types"
 
 // Minimal V2 (Psychoscript) GUI for the existing github-panel server part.
 // Read-only by design: history, branches and working-tree changes come from the server's `github-panel` RPC.
@@ -10,8 +10,9 @@ const COMMIT_LIMIT = 80
 const DIFF_PREVIEW_LINES = 400
 const REFRESH_AFTER_MS = 10_000
 
-type Tab = "changes" | "history" | "branches"
+type Tab = "changes" | "history" | "branches" | "pulls" | "issues"
 type Scope = "current" | "local" | "all"
+type IssuesFilter = "open" | "closed" | "all"
 type Section = "conflict" | "staged" | "unstaged"
 type GitAction = "fetch" | "pull" | "push"
 
@@ -46,7 +47,12 @@ function operationLabel(operation: string): string {
 const TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "changes", label: "变更", icon: "file-document" },
   { id: "history", label: "历史", icon: "branch" },
-  { id: "branches", label: "分支", icon: "branch" },
+  { id: "branches", label: "分支", icon: "branch-out" },
+]
+
+const GITHUB_TABS: { id: Tab; label: string; icon: IconName }[] = [
+  { id: "pulls", label: "PR", icon: "review" },
+  { id: "issues", label: "Issue", icon: "bubble-5" },
 ]
 
 const SCOPES: { id: Scope; label: string }[] = [
@@ -54,6 +60,16 @@ const SCOPES: { id: Scope; label: string }[] = [
   { id: "local", label: "本地" },
   { id: "all", label: "全部" },
 ]
+
+const ISSUES_FILTERS: { id: IssuesFilter; label: string }[] = [
+  { id: "open", label: "Open" },
+  { id: "closed", label: "Closed" },
+  { id: "all", label: "全部" },
+]
+
+function isGithubTab(tab: Tab): tab is "pulls" | "issues" {
+  return tab === "pulls" || tab === "issues"
+}
 
 const LANE_COLORS: Color[] = [
   "#4f8cff",
@@ -85,9 +101,48 @@ interface BranchListRow {
   branch?: Branch
 }
 
+interface GithubDetail {
+  key: string
+  kind: "pr" | "issue"
+  repo: string
+  number: number
+  loading: boolean
+  error?: string
+  item?: ItemDetail
+}
+
 function remoteLocalName(name: string): string {
   const slash = name.indexOf("/")
   return slash === -1 ? name : name.slice(slash + 1)
+}
+
+function githubStateLabel(state: "OPEN" | "CLOSED" | "MERGED", draft = false): string {
+  if (state === "MERGED") return "已合并"
+  if (state === "CLOSED") return "已关闭"
+  return draft ? "草稿" : "打开"
+}
+
+function githubStateVariant(
+  state: "OPEN" | "CLOSED" | "MERGED",
+  draft = false,
+): "neutral" | "accent" | "subtle" | "warning" | "danger" | "success" {
+  if (state === "MERGED") return "accent"
+  if (state === "CLOSED") return "danger"
+  return draft ? "neutral" : "success"
+}
+
+function checkVariant(state: "success" | "failure" | "pending" | "skipped"): "success" | "danger" | "warning" | "neutral" {
+  if (state === "success") return "success"
+  if (state === "failure") return "danger"
+  if (state === "pending") return "warning"
+  return "neutral"
+}
+
+function checkLabel(state: "success" | "failure" | "pending" | "skipped"): string {
+  if (state === "success") return "通过"
+  if (state === "failure") return "失败"
+  if (state === "pending") return "进行中"
+  return "跳过"
 }
 
 interface State {
@@ -119,6 +174,14 @@ interface State {
   diffLoading: boolean
   diffExpanded?: boolean
   diffDoc?: DiffDocument
+  pulls?: Pulls
+  pullsLoading: boolean
+  pullsError?: string
+  issues?: Issues
+  issuesLoading: boolean
+  issuesError?: string
+  issuesFilter: IssuesFilter
+  detail?: GithubDetail
 }
 
 function createState(sessionId: string, directory: string): State {
@@ -139,6 +202,9 @@ function createState(sessionId: string, directory: string): State {
     detailsLoading: {},
     detailsError: {},
     diffLoading: false,
+    pullsLoading: false,
+    issuesLoading: false,
+    issuesFilter: "open",
   }
 }
 
@@ -178,6 +244,12 @@ function relativeTime(seconds: number): string {
   if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`
   if (diff < 86400 * 30) return `${Math.floor(diff / 86400)} 天前`
   return new Date(seconds * 1000).toLocaleDateString()
+}
+
+function relativeIso(value: string): string {
+  const time = Date.parse(value)
+  if (!Number.isFinite(time)) return value
+  return relativeTime(Math.floor(time / 1000))
 }
 
 function formatDate(seconds: number): string {
@@ -261,10 +333,33 @@ export default plugin.defineWindow((ctx) => {
   const Diff = ctx.GetService("Diff")
   const Dialog = ctx.GetService("Dialog")
   const Menu = ctx.GetService("Menu")
+  const Store = ctx.GetService("Store")
+  const System = ctx.GetService("System")
   const redraw = ctx.CreateSignal()
   const commitEditor = ctx.CreateEditor("")
   const states = new Map<string, State>()
   let chromeVersion = 0
+  const prefs = Store.Value<{ showGithub?: boolean }>("prefs", { showGithub: true })
+
+  function githubEnabled(): boolean {
+    return prefs.Get()?.showGithub !== false
+  }
+
+  function applyGithubVisibility() {
+    for (const state of states.values()) {
+      if (!githubEnabled() && isGithubTab(state.tab)) state.tab = "changes"
+      state.version++
+    }
+    redraw.Fire()
+  }
+
+  function setGithubEnabled(value: boolean) {
+    const current = prefs.Get() ?? {}
+    prefs.Set({ ...current, showGithub: value })
+    applyGithubVisibility()
+  }
+
+  prefs.Changed.Connect(applyGithubVisibility)
 
   // 输入提交说明时宿主不会自动重绘面板：监听编辑器变化，刷新面板以同步文字、占位符与按钮状态。
   commitEditor.Changed.Connect(() => {
@@ -705,6 +800,13 @@ export default plugin.defineWindow((ctx) => {
     if (!overview) return
     const items: MenuEntry[] = [
       {
+        id: "toggle-github",
+        title: githubEnabled() ? "隐藏 GitHub PR / Issue 标签" : "显示 GitHub PR / Issue 标签",
+        icon: "github",
+        checked: githubEnabled(),
+      },
+      { kind: "separator" },
+      {
         id: "stash",
         title: "暂存当前改动（stash）",
         icon: "archive",
@@ -727,7 +829,9 @@ export default plugin.defineWindow((ctx) => {
       },
     ]
     const choice = await Menu.OpenAsync({ anchorKey: "git-more", items })
-    if (choice === "stash") {
+    if (choice === "toggle-github") {
+      setGithubEnabled(!githubEnabled())
+    } else if (choice === "stash") {
       await runOperation(state, "stash", "暂存改动", (cwd) => call<unknown>(state, "stash", { cwd }), "已暂存当前改动")
     } else if (choice === "stash-pop") {
       await runOperation(state, "stashPop", "恢复 stash", (cwd) => call<unknown>(state, "stashPop", { cwd }), "已恢复最近 stash")
@@ -797,6 +901,78 @@ export default plugin.defineWindow((ctx) => {
     } else if (choice === "delete") {
       await deleteBranchAction(state, branch)
     }
+  }
+
+  function githubRepo(state: State): string | null {
+    const remote = state.overview?.remote
+    return remote ? `${remote.owner}/${remote.repo}` : null
+  }
+
+  async function loadPulls(state: State, fresh = false) {
+    if (state.pullsLoading) return
+    state.pullsLoading = true
+    state.pullsError = undefined
+    bump(state)
+    try {
+      const result = await call<Pulls>(state, "pulls", { cwd: state.cwd || state.directory, fresh })
+      state.pulls = result ?? { error: null, items: [] }
+    } catch (error) {
+      state.pullsError = errorMessage(error)
+    } finally {
+      state.pullsLoading = false
+      bump(state)
+    }
+  }
+
+  async function loadIssues(state: State, fresh = false) {
+    if (state.issuesLoading) return
+    state.issuesLoading = true
+    state.issuesError = undefined
+    bump(state)
+    try {
+      const result = await call<Issues>(state, "issues", {
+        cwd: state.cwd || state.directory,
+        state: state.issuesFilter,
+        mine: false,
+        search: "",
+        fresh,
+      })
+      state.issues = result ?? { error: null, items: [] }
+    } catch (error) {
+      state.issuesError = errorMessage(error)
+    } finally {
+      state.issuesLoading = false
+      bump(state)
+    }
+  }
+
+  async function loadGithubDetail(state: State, kind: "pr" | "issue", repo: string, number: number, fresh = false) {
+    const key = `${repo}#${number}`
+    if (state.detail?.key === key && state.detail.loading) return
+    state.detail = { key, kind, repo, number, loading: true }
+    bump(state)
+    try {
+      const item = await call<ItemDetail>(state, "item", { repo, number, fresh })
+      if (state.detail?.key === key) {
+        state.detail = { key, kind, repo, number, loading: false, item }
+        bump(state)
+      }
+    } catch (error) {
+      if (state.detail?.key === key) {
+        state.detail = { key, kind, repo, number, loading: false, error: errorMessage(error) }
+        bump(state)
+      }
+    }
+  }
+
+  function openGithubItem(state: State, kind: "pr" | "issue", number: number) {
+    const repo = githubRepo(state)
+    if (!repo) {
+      state.notice = { tone: "danger", text: "未检测到 GitHub 远程仓库，无法读取详情" }
+      bump(state)
+      return
+    }
+    void loadGithubDetail(state, kind, repo, number, false)
   }
 
   async function pollState(state: State) {
@@ -1007,11 +1183,19 @@ export default plugin.defineWindow((ctx) => {
 
   function buildTabs(view: View, state: State): UiNode {
     const fileCount = state.overview?.files?.length ?? 0
-    const items: UiTabItem[] = TABS.map((tab) => ({
+    const tabs = githubEnabled() ? [...TABS, ...GITHUB_TABS] : TABS
+    const items: UiTabItem[] = tabs.map((tab) => ({
       id: tab.id,
       label: tab.label,
       icon: tab.icon,
-      badge: tab.id === "changes" && fileCount > 0 ? String(fileCount) : undefined,
+      badge:
+        tab.id === "changes" && fileCount > 0
+          ? String(fileCount)
+          : tab.id === "pulls" && (state.pulls?.items?.length ?? 0) > 0
+            ? String(state.pulls?.items.length)
+            : tab.id === "issues" && (state.issues?.items?.length ?? 0) > 0
+              ? String(state.issues?.items.length)
+              : undefined,
     }))
     return ui.box({ w: "full", px: 8, py: 4, fill: "bg-base" }, [
       ui.tabs({
@@ -1023,9 +1207,12 @@ export default plugin.defineWindow((ctx) => {
         size: "small",
         onChange: view.Handler((event) => {
           const next = event.value as Tab | undefined
-          if (!next || next === state.tab) return
+          if (!next || next === state.tab || (isGithubTab(next) && !githubEnabled())) return
           state.tab = next
+          state.detail = undefined
           bump(state)
+          if (next === "pulls" && !state.pulls && !state.pullsLoading) void loadPulls(state)
+          if (next === "issues" && !state.issues && !state.issuesLoading) void loadIssues(state)
         }),
       }),
     ])
@@ -1823,6 +2010,453 @@ export default plugin.defineWindow((ctx) => {
     ])
   }
 
+  function buildGithubErrorRow(view: View, message: string, retry: () => void): UiNode {
+    return ui.row(
+      { key: "gh-error", w: "full", px: 10, py: 6, gap: 8, align: "center", fill: "status-danger-bg", radius: 6 },
+      [
+        ui.icon("circle-exclamation", { size: 14, color: "status-danger" }),
+        ui.text(message, { size: 11, color: "text-base", grow: 1, wrap: true }),
+        ui.button({
+          key: "gh-retry",
+          text: "重试",
+          size: "small",
+          variant: "neutral",
+          onPress: view.Handler(retry),
+        }),
+      ],
+    )
+  }
+
+  function buildPullRequestRow(state: State, pr: Pulls["items"][number]): UiNode {
+    return ui.row(
+      {
+        key: `pr:${pr.number}`,
+        w: "full",
+        px: 10,
+        py: 6,
+        gap: 8,
+        align: "center",
+        hover: "surface-hover",
+        radius: 6,
+        onPress: () => openGithubItem(state, "pr", pr.number),
+      },
+      [
+        ui.icon("review", { size: 14, color: pr.state === "OPEN" ? "accent" : "text-weak" }),
+        ui.col({ grow: 1, shrink: true, gap: 2 }, [
+          ui.row({ w: "full", gap: 6, align: "center" }, [
+            ui.badge({ text: githubStateLabel(pr.state, pr.draft), variant: githubStateVariant(pr.state, pr.draft) }),
+            ui.text(pr.title || "(无标题)", {
+              size: 12,
+              weight: "medium",
+              color: "text-strong",
+              grow: 1,
+              shrink: true,
+              truncate: true,
+              wrap: false,
+            }),
+          ]),
+          ui.text(`#${pr.number} · ${pr.author} · ${pr.head} → ${pr.base} · ${relativeIso(pr.updated)}`, {
+            size: 11,
+            color: "text-weak",
+            truncate: true,
+            wrap: false,
+          }),
+        ]),
+        ...(pr.checks !== "none"
+          ? [
+              ui.badge({
+                key: "checks",
+                text: pr.checks === "success" ? "检查通过" : pr.checks === "failure" ? "检查失败" : "检查中",
+                variant: pr.checks === "success" ? "success" : pr.checks === "failure" ? "danger" : "warning",
+              }) as UiNode,
+            ]
+          : []),
+      ],
+    )
+  }
+
+  function buildIssueRow(state: State, issue: Issues["items"][number]): UiNode {
+    const labels = issue.labels.slice(0, 3).map((label) =>
+      ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle" }),
+    )
+    if (issue.labels.length > 3) labels.push(ui.badge({ key: "labels-more", text: `+${issue.labels.length - 3}`, variant: "subtle" }))
+    return ui.row(
+      {
+        key: `issue:${issue.number}`,
+        w: "full",
+        px: 10,
+        py: 6,
+        gap: 8,
+        align: "center",
+        hover: "surface-hover",
+        radius: 6,
+        onPress: () => openGithubItem(state, "issue", issue.number),
+      },
+      [
+        ui.icon("bubble-5", { size: 14, color: issue.state === "OPEN" ? "accent" : "text-weak" }),
+        ui.col({ grow: 1, shrink: true, gap: 2 }, [
+          ui.row({ w: "full", gap: 6, align: "center" }, [
+            ui.badge({ text: githubStateLabel(issue.state), variant: githubStateVariant(issue.state) }),
+            ui.text(issue.title || "(无标题)", {
+              size: 12,
+              weight: "medium",
+              color: "text-strong",
+              grow: 1,
+              shrink: true,
+              truncate: true,
+              wrap: false,
+            }),
+          ]),
+          ui.row({ w: "full", gap: 5, align: "center", wrap: false }, [
+            ui.text(`#${issue.number} · ${issue.author} · ${relativeIso(issue.updated)}`, {
+              size: 11,
+              color: "text-weak",
+              truncate: true,
+              shrink: true,
+            }),
+            ...labels,
+          ]),
+        ]),
+      ],
+    )
+  }
+
+  function buildGithubDetail(view: View, state: State, detail: GithubDetail): UiNode {
+    const item = detail.item
+    const toolbar = ui.row(
+      { key: "gh-detail-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 6, align: "center" },
+      [
+        ui.button({
+          key: "gh-back",
+          text: "返回",
+          icon: "arrow-left",
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => {
+            state.detail = undefined
+            bump(state)
+          }),
+        }),
+        ui.text(`${detail.repo}#${detail.number}`, {
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          grow: 1,
+          shrink: true,
+          truncate: true,
+          wrap: false,
+        }),
+        ui.iconButton({
+          key: "gh-detail-open",
+          icon: "square-arrow-top-right",
+          label: "在浏览器打开",
+          help: "在浏览器打开",
+          size: "small",
+          variant: "ghost",
+          disabled: !item?.url,
+          onPress: view.Handler(() => {
+            if (item?.url) System.OpenExternal(item.url)
+          }),
+        }),
+        ui.iconButton({
+          key: "gh-detail-refresh",
+          icon: "refresh",
+          label: "刷新详情",
+          help: "重新读取详情",
+          size: "small",
+          variant: "ghost",
+          disabled: detail.loading,
+          onPress: view.Handler(() => {
+            void loadGithubDetail(state, detail.kind, detail.repo, detail.number, true)
+          }),
+        }),
+      ],
+    )
+
+    if (!item) {
+      if (detail.error) {
+        return ui.col({ w: "full", grow: 1, gap: 0 }, [
+          toolbar,
+          ui.box({ w: "full", px: 8, pt: 6 }, [
+            buildGithubErrorRow(view, `读取详情失败：${detail.error}`, () => {
+              void loadGithubDetail(state, detail.kind, detail.repo, detail.number, true)
+            }),
+          ]),
+        ])
+      }
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        messageBox("clock", "读取详情中…"),
+      ])
+    }
+
+    const sections: UiNode[] = []
+    sections.push(
+      ui.row({ key: "title", w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.badge({ text: githubStateLabel(item.state, item.draft), variant: githubStateVariant(item.state, item.draft) }),
+        item.kind === "pr" && item.draft ? ui.badge({ text: "草稿", variant: "neutral" }) : null,
+        ui.text(item.title || "(无标题)", { size: 14, weight: "semibold", color: "text-strong", grow: 1, wrap: true }),
+      ]),
+    )
+    sections.push(
+      ui.text(
+        `#${item.number} · ${item.author} · 创建 ${relativeIso(item.created)} · 更新 ${relativeIso(item.updated)}` +
+          (item.milestone ? ` · 里程碑 ${item.milestone}` : ""),
+        { key: "meta", size: 11, color: "text-weak", wrap: true },
+      ),
+    )
+    if (item.labels.length > 0 || item.assignees.length > 0) {
+      sections.push(
+        ui.row({ key: "tags", w: "full", gap: 5, align: "center", wrap: true }, [
+          ...item.labels.map((label) => ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle" })),
+          ...(item.assignees.length > 0
+            ? [ui.text(`指派人：${item.assignees.join(", ")}`, { key: "assignees", size: 11, color: "text-weak" }) as UiNode]
+            : []),
+        ]),
+      )
+    }
+    if (item.pr) {
+      const pr = item.pr
+      const checks = pr.checks.slice(0, 15).map((check) =>
+        ui.row({ key: `check:${check.name}`, w: "full", gap: 6, align: "center" }, [
+          ui.badge({ text: checkLabel(check.state), variant: checkVariant(check.state) }),
+          ui.text(check.name, { size: 11, color: "text-base", grow: 1, truncate: true, wrap: false }),
+        ]),
+      )
+      const prChildren: UiNode[] = [
+        ui.text(
+          `${pr.head} → ${pr.base} · +${pr.additions} -${pr.deletions} · ${pr.files} 个文件` +
+            (pr.review ? ` · 审查：${pr.review}` : "") +
+            (pr.mergeable && pr.mergeable !== "UNKNOWN" ? ` · 可合并：${pr.mergeable}` : ""),
+          { key: "pr-meta", size: 11, color: "text-weak", wrap: true },
+        ),
+        ...(pr.requested.length > 0
+          ? [ui.text(`请求审查：${pr.requested.join(", ")}`, { key: "pr-requested", size: 11, color: "text-weak", wrap: true }) as UiNode]
+          : []),
+        ...(checks.length > 0 ? [ui.divider({ key: "pr-divider", w: "full" }) as UiNode, ...checks] : []),
+        ...(pr.checks.length > 15
+          ? [ui.text(`… 其余 ${pr.checks.length - 15} 项检查`, { key: "pr-more-checks", size: 11, color: "text-weaker" }) as UiNode]
+          : []),
+      ]
+      sections.push(
+        ui.col(
+          { key: "pr-box", w: "full", px: 10, py: 8, gap: 4, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+          prChildren,
+        ),
+      )
+    }
+    if (item.links && item.links.length > 0) {
+      sections.push(
+        ui.row({ key: "links", w: "full", gap: 5, align: "center", wrap: true }, [
+          ui.text("关联：", { size: 11, color: "text-weak" }),
+          ...item.links.map((link) => ui.badge({ key: `${link.repo}#${link.number}`, text: `${link.repo}#${link.number}`, variant: "subtle" })),
+        ]),
+      )
+    }
+    sections.push(
+      ui.box(
+        { key: "body", w: "full", px: 10, py: 8, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+        [ui.text(item.body?.trim() ? item.body : "(没有描述)", { size: 12, color: "text-base", wrap: true, selectable: true })],
+      ),
+    )
+    sections.push(
+      ui.row({ key: "comments-title", w: "full", gap: 6, align: "center" }, [
+        ui.text(`评论（${item.comments.length}）`, { size: 12, weight: "semibold", color: "text-weak" }),
+      ]),
+    )
+    const shownComments = item.comments.slice(0, 50)
+    for (let index = 0; index < shownComments.length; index++) {
+      const comment = shownComments[index]!
+      sections.push(
+        ui.col(
+          { key: `comment:${index}`, w: "full", px: 10, py: 8, gap: 4, fill: "bg-weak", radius: 6 },
+          [
+            ui.text(`${comment.author} · ${relativeIso(comment.created)}`, { size: 11, color: "text-weak", truncate: true, wrap: false }),
+            ui.text(comment.body || "(空评论)", { size: 12, color: "text-base", wrap: true, selectable: true }),
+          ],
+        ),
+      )
+    }
+    if (item.comments.length > shownComments.length) {
+      sections.push(
+        ui.text(`… 其余 ${item.comments.length - shownComments.length} 条评论`, {
+          key: "comments-more",
+          size: 11,
+          color: "text-weaker",
+        }),
+      )
+    }
+
+    return ui.col({ w: "full", grow: 1, gap: 0 }, [
+      toolbar,
+      ...(detail.error
+        ? [
+            ui.box({ key: "gh-detail-stale-error", w: "full", px: 8, pb: 6 }, [
+              buildGithubErrorRow(view, `刷新详情失败：${detail.error}`, () => {
+                void loadGithubDetail(state, detail.kind, detail.repo, detail.number, true)
+              }) as UiNode,
+            ]),
+          ]
+        : []),
+      ui.col({ key: "gh-detail-scroll", w: "full", grow: 1, scrollY: true, px: 10, pb: 12, gap: 8 }, sections),
+    ])
+  }
+
+  function buildPulls(view: View, state: State): UiNode {
+    if (state.detail && state.detail.kind === "pr") return buildGithubDetail(view, state, state.detail)
+    const data = state.pulls
+    const toolbar = ui.row(
+      { key: "pulls-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 8, align: "center" },
+      [
+        ui.icon("review", { size: 14, color: "text-weak" }),
+        ui.text("Pull Requests", { size: 12, weight: "semibold", color: "text-strong" }),
+        ...((data?.items?.length ?? 0) > 0
+          ? [ui.badge({ key: "pulls-count", text: String(data?.items.length), variant: "subtle", mono: true }) as UiNode]
+          : []),
+        ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "pulls-refresh",
+          text: "刷新",
+          icon: "refresh",
+          size: "small",
+          variant: "ghost",
+          loading: state.pullsLoading,
+          disabled: state.pullsLoading,
+          onPress: view.Handler(() => {
+            void loadPulls(state, true)
+          }),
+        }),
+      ],
+    )
+    if (!data && state.pullsLoading) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("clock", "读取 Pull Requests…")])
+    }
+    if (!data && state.pullsError) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        ui.box({ w: "full", px: 8, pt: 6 }, [
+          buildGithubErrorRow(view, `读取 PR 失败：${state.pullsError}`, () => {
+            void loadPulls(state, true)
+          }),
+        ]),
+      ])
+    }
+    if (!data) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        messageBox("review", "打开 PR 标签页以读取 Pull Requests"),
+      ])
+    }
+    if (data.error) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        ui.box({ w: "full", px: 8, pt: 6 }, [
+          buildGithubErrorRow(
+            view,
+            `无法读取 Pull Requests：${data.error}。请确认已安装 gh 并登录（gh auth login），且仓库有 GitHub 远程。`,
+            () => {
+              void loadPulls(state, true)
+            },
+          ),
+        ]),
+      ])
+    }
+    if (data.items.length === 0) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("review", "没有 Pull Request")])
+    }
+    return ui.col({ w: "full", grow: 1, gap: 0 }, [
+      toolbar,
+      ui.col(
+        { key: "pulls-list", w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 2 },
+        data.items.map((pr) => buildPullRequestRow(state, pr)),
+      ),
+    ])
+  }
+
+  function buildIssues(view: View, state: State): UiNode {
+    if (state.detail && state.detail.kind === "issue") return buildGithubDetail(view, state, state.detail)
+    const data = state.issues
+    const filterItems = ISSUES_FILTERS.map((item) => ({ id: item.id, label: item.label }))
+    const toolbar = ui.row(
+      { key: "issues-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 8, align: "center" },
+      [
+        ui.icon("bubble-5", { size: 14, color: "text-weak" }),
+        ui.text("Issues", { size: 12, weight: "semibold", color: "text-strong" }),
+        ...((data?.items?.length ?? 0) > 0
+          ? [ui.badge({ key: "issues-count", text: String(data?.items.length), variant: "subtle", mono: true }) as UiNode]
+          : []),
+        ui.spacer({ grow: 1 }),
+        ui.segmented({
+          key: "issues-filter",
+          items: filterItems,
+          value: state.issuesFilter,
+          showLabels: true,
+          onChange: view.Handler((event) => {
+            const next = event.value as IssuesFilter | undefined
+            if (!next || next === state.issuesFilter) return
+            state.issuesFilter = next
+            state.issues = undefined
+            state.issuesError = undefined
+            bump(state)
+            void loadIssues(state, false)
+          }),
+        }),
+        ui.button({
+          key: "issues-refresh",
+          text: "刷新",
+          icon: "refresh",
+          size: "small",
+          variant: "ghost",
+          loading: state.issuesLoading,
+          disabled: state.issuesLoading,
+          onPress: view.Handler(() => {
+            void loadIssues(state, true)
+          }),
+        }),
+      ],
+    )
+    if (!data && state.issuesLoading) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("clock", "读取 Issues…")])
+    }
+    if (!data && state.issuesError) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        ui.box({ w: "full", px: 8, pt: 6 }, [
+          buildGithubErrorRow(view, `读取 Issue 失败：${state.issuesError}`, () => {
+            void loadIssues(state, true)
+          }),
+        ]),
+      ])
+    }
+    if (!data) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("bubble-5", "打开 Issue 标签页以读取 Issues")])
+    }
+    if (data.error) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        ui.box({ w: "full", px: 8, pt: 6 }, [
+          buildGithubErrorRow(
+            view,
+            `无法读取 Issues：${data.error}。请确认已安装 gh 并登录（gh auth login），且仓库有 GitHub 远程。`,
+            () => {
+              void loadIssues(state, true)
+            },
+          ),
+        ]),
+      ])
+    }
+    if (data.items.length === 0) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("bubble-5", "没有 Issue")])
+    }
+    return ui.col({ w: "full", grow: 1, gap: 0 }, [
+      toolbar,
+      ui.col(
+        { key: "issues-list", w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 2 },
+        data.items.map((issue) => buildIssueRow(state, issue)),
+      ),
+    ])
+  }
+
   function buildSidebar(view: View): UiNode {
     const routed = Sessions.Routed()
     if (!routed || !routed.directory) {
@@ -1966,8 +2600,14 @@ export default plugin.defineWindow((ctx) => {
       content = buildChanges(view, state)
     } else if (state.tab === "history") {
       content = buildHistory(view, state)
-    } else {
+    } else if (state.tab === "branches") {
       content = buildBranches(view, state)
+    } else if (state.tab === "pulls" && githubEnabled()) {
+      content = buildPulls(view, state)
+    } else if (state.tab === "issues" && githubEnabled()) {
+      content = buildIssues(view, state)
+    } else {
+      content = buildChanges(view, state)
     }
     children.push(ui.box({ key: "content", w: "full", grow: 1, fill: "bg-base" }, [content]))
     return ui.col({ w: "full", h: "full", fill: "bg-base", gap: 0 }, children)
@@ -1979,6 +2619,22 @@ export default plugin.defineWindow((ctx) => {
     run: () => {
       Layout.TogglePanel("main")
     },
+  })
+
+  ctx.AddSetting({
+    id: "github-tabs",
+    title: "显示 GitHub PR / Issue 标签",
+    description: "在 Git 面板中显示 Pull Requests 与 Issues 列表和详情页（需要本机 gh 已登录）",
+    keywords: "github pull request issue pr 标签",
+    render: (view) =>
+      ui.switch({
+        key: "github-tabs-setting",
+        checked: githubEnabled(),
+        onChange: view.Handler((event) => {
+          const next = typeof event.checked === "boolean" ? event.checked : !githubEnabled()
+          setGithubEnabled(next)
+        }),
+      }),
   })
 
   ctx.AddPanel({
