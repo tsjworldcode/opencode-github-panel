@@ -13,6 +13,18 @@ const REFRESH_AFTER_MS = 10_000
 type Tab = "changes" | "history" | "branches"
 type Scope = "current" | "local" | "all"
 type Section = "conflict" | "staged" | "unstaged"
+type GitAction = "fetch" | "pull" | "push"
+
+interface Notice {
+  tone: "success" | "danger"
+  text: string
+}
+
+const ACTION_LABEL: Record<GitAction, string> = {
+  fetch: "获取",
+  pull: "拉取",
+  push: "推送",
+}
 
 const TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "changes", label: "变更", icon: "file-document" },
@@ -60,6 +72,8 @@ interface State {
   scope: Scope
   version: number
   error?: string
+  action?: GitAction
+  notice?: Notice
   overview?: Overview | null
   commits: Commit[]
   branches: Branch[]
@@ -259,6 +273,7 @@ export default plugin.defineWindow((ctx) => {
     if (!initial) {
       state.loading = true
       state.error = undefined
+      state.notice = undefined
       bump(state)
     }
     try {
@@ -319,7 +334,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   async function reloadCommits(state: State) {
-    if (state.refreshing) return
+    if (state.refreshing || state.action) return
     state.refreshing = true
     state.loading = true
     state.error = undefined
@@ -340,6 +355,32 @@ export default plugin.defineWindow((ctx) => {
       state.loading = false
       bump(state)
     }
+  }
+
+  async function runGitAction(state: State, action: GitAction) {
+    if (state.action || state.refreshing) return
+    const overview = state.overview
+    if (!overview) return
+    const cwd = state.cwd ?? overview.root ?? state.directory
+    state.action = action
+    state.notice = undefined
+    bump(state)
+    let failure: string | undefined
+    try {
+      if (action === "fetch") await call<unknown>(state, "fetch", { cwd })
+      else if (action === "pull") await call<unknown>(state, "pull", { cwd })
+      // 首次推送由服务端自动 `git push -u origin HEAD`，已有上游时普通推送（不带 force）。
+      else await call<unknown>(state, "push", { cwd, force: false })
+    } catch (error) {
+      failure = errorMessage(error)
+    }
+    // 无论成功失败都刷新一次：拉取冲突或推送拒绝后，变更列表与 ahead/behind 需要同步。
+    await refresh(state)
+    state.action = undefined
+    state.notice = failure
+      ? { tone: "danger", text: `${ACTION_LABEL[action]}失败：${failure}` }
+      : { tone: "success", text: `${ACTION_LABEL[action]}完成` }
+    bump(state)
   }
 
   async function loadDetails(state: State, hash: string) {
@@ -427,6 +468,7 @@ export default plugin.defineWindow((ctx) => {
 
   function buildHeader(view: View, state: State): UiNode {
     const overview = state.overview
+    const busy = !!state.action || state.refreshing
     let title = "Git"
     let subtitle = state.directory
     if (overview === null) {
@@ -453,17 +495,62 @@ export default plugin.defineWindow((ctx) => {
           ui.text(title, { size: 13, weight: "semibold", color: "text-strong", truncate: true, wrap: false }),
           ui.text(subtitle, { size: 11, color: "text-weak", mono: true, truncate: true, wrap: false }),
         ]),
-        ui.button({
-          key: "refresh",
-          text: "刷新",
-          icon: "refresh",
-          size: "small",
-          variant: "ghost",
-          loading: state.loading,
-          onPress: view.Handler(() => {
-            void refresh(state)
+        ui.row({ gap: 4, align: "center", shrink: false }, [
+          ui.button({
+            key: "fetch",
+            text: "获取",
+            icon: "outline-rotate-clockwise",
+            size: "small",
+            variant: "ghost",
+            help: "git fetch --all --prune",
+            disabled: !overview || busy,
+            loading: state.action === "fetch",
+            onPress: view.Handler(() => {
+              void runGitAction(state, "fetch")
+            }),
           }),
-        }),
+          ui.button({
+            key: "pull",
+            text: overview && overview.behind > 0 ? `拉取 ${overview.behind}` : "拉取",
+            icon: "download",
+            size: "small",
+            variant: "ghost",
+            help: overview?.upstream ? `git pull（上游 ${overview.upstream}）` : "当前分支没有上游分支，请先推送一次",
+            disabled: !overview || !overview.upstream || busy,
+            loading: state.action === "pull",
+            onPress: view.Handler(() => {
+              void runGitAction(state, "pull")
+            }),
+          }),
+          ui.button({
+            key: "push",
+            text: overview && overview.ahead > 0 ? `推送 ${overview.ahead}` : "推送",
+            icon: "cloud-upload",
+            size: "small",
+            variant: "ghost",
+            help:
+              overview && !overview.upstream
+                ? "首次推送会设置上游分支（git push -u origin HEAD）"
+                : "git push",
+            disabled: !overview || !overview.branch || busy,
+            loading: state.action === "push",
+            onPress: view.Handler(() => {
+              void runGitAction(state, "push")
+            }),
+          }),
+          ui.button({
+            key: "refresh",
+            text: "刷新",
+            icon: "refresh",
+            size: "small",
+            variant: "ghost",
+            loading: state.loading && !state.action,
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void refresh(state)
+            }),
+          }),
+        ]),
       ]),
     ])
   }
@@ -507,6 +594,39 @@ export default plugin.defineWindow((ctx) => {
           variant: "neutral",
           onPress: view.Handler(() => {
             void refresh(state)
+          }),
+        }),
+      ],
+    )
+  }
+
+  function buildNoticeRow(view: View, state: State, notice: Notice): UiNode {
+    const danger = notice.tone === "danger"
+    return ui.row(
+      {
+        key: "notice-row",
+        w: "full",
+        px: 12,
+        py: 6,
+        gap: 8,
+        align: "center",
+        fill: danger ? "status-danger-bg" : "status-success-bg",
+        radius: 6,
+      },
+      [
+        ui.icon(danger ? "circle-exclamation" : "circle-check", {
+          size: 14,
+          color: danger ? "status-danger" : "status-success",
+        }),
+        ui.text(notice.text, { size: 11, color: "text-base", grow: 1, wrap: true, selectable: true }),
+        ui.button({
+          key: "dismiss",
+          text: "关闭",
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => {
+            state.notice = undefined
+            bump(state)
           }),
         }),
       ],
@@ -782,7 +902,7 @@ export default plugin.defineWindow((ctx) => {
           showLabels: true,
           onChange: view.Handler((event) => {
             const next = event.value as Scope | undefined
-            if (!next || next === state.scope) return
+            if (!next || next === state.scope || state.action || state.refreshing) return
             state.scope = next
             void reloadCommits(state)
           }),
@@ -1008,6 +1128,9 @@ export default plugin.defineWindow((ctx) => {
     if (state.error && (overviewLoaded || !state.loading)) {
       children.push(ui.box({ w: "full", px: 8, pt: 6 }, [buildErrorRow(view, state, state.error)]))
     }
+    if (state.notice) {
+      children.push(ui.box({ w: "full", px: 8, pt: 6 }, [buildNoticeRow(view, state, state.notice)]))
+    }
 
     let content: UiNode
     if (!overviewLoaded) {
@@ -1048,7 +1171,7 @@ export default plugin.defineWindow((ctx) => {
         ensureStarted(state)
         return
       }
-      if (!state.refreshing && Date.now() - state.loadedAt > REFRESH_AFTER_MS) void refresh(state)
+      if (!state.refreshing && !state.action && Date.now() - state.loadedAt > REFRESH_AFTER_MS) void refresh(state)
     },
     render: (view, props) => {
       const state = stateFor(props)

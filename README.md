@@ -5,8 +5,10 @@ A Git and GitHub side panel for OpenCode Desktop, in the spirit of GitLens.
 ## OpenCode Desktop V2 fork (lite GUI)
 
 This fork keeps the original server part and adds a Psychoscript GUI plugin in `gui/` (`gui/plugin.toml`), because
-OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V2 GUI is read-only for now:
+OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V2 GUI is still a lite version:
 
+- **Fetch / Pull / Push**: buttons in the panel header (requires the `server-write` capability); results and git errors
+  show in a notice row and the repository state refreshes afterwards.
 - **Changes**: grouped conflicted, staged and unstaged files with inline unified diff previews.
 - **History**: topo-ordered commit list with lane graph, refs, author/time and expandable commit details (files/body);
   scopes: current branch, local, or all.
