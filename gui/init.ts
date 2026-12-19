@@ -260,6 +260,7 @@ export default plugin.defineWindow((ctx) => {
   const Layout = ctx.GetService("Layout")
   const Diff = ctx.GetService("Diff")
   const Dialog = ctx.GetService("Dialog")
+  const Menu = ctx.GetService("Menu")
   const redraw = ctx.CreateSignal()
   const commitEditor = ctx.CreateEditor("")
   const states = new Map<string, State>()
@@ -487,6 +488,29 @@ export default plugin.defineWindow((ctx) => {
     )
   }
 
+  async function discardEntries(state: State, entries: FileEntry[]) {
+    if (state.action || state.refreshing || entries.length === 0) return
+    const tracked = [...new Set(entries.filter((entry) => !entry.file.untracked).map((entry) => entry.file.path))]
+    const untracked = [...new Set(entries.filter((entry) => entry.file.untracked).map((entry) => entry.file.path))]
+    if (tracked.length === 0 && untracked.length === 0) return
+    const target = entries.length === 1 ? entries[0]?.file.path ?? "" : `${entries.length} 个文件`
+    const ok = await Dialog.ConfirmAsync({
+      title: `丢弃 ${target} 的未暂存修改？`,
+      body: "未暂存的修改将永久丢失；未跟踪文件会被直接删除且不会进入回收站。此操作无法撤销。",
+      confirmLabel: "丢弃修改",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!ok) return
+    await runOperation(
+      state,
+      "discard",
+      "丢弃修改",
+      (cwd) => call<unknown>(state, "discard", { cwd, tracked, untracked }),
+      "已丢弃未暂存修改",
+    )
+  }
+
   async function commitChanges(state: State, mode: "staged" | "all" | "amend") {
     if (state.action || state.refreshing) return
     const overview = state.overview
@@ -535,6 +559,46 @@ export default plugin.defineWindow((ctx) => {
       commitEditor.SetText("")
       bump(state)
     }
+  }
+
+  async function commitAndPush(state: State) {
+    if (state.action || state.refreshing) return
+    const overview = state.overview
+    if (!overview) return
+    const message = commitEditor.Text().trim()
+    const entries = fileEntries(overview)
+    if (entries.length === 0) {
+      state.notice = { tone: "danger", text: "工作区没有可提交的变更" }
+      bump(state)
+      return
+    }
+    if (!message) {
+      state.notice = { tone: "danger", text: "请输入提交说明" }
+      bump(state)
+      commitEditor.Focus()
+      return
+    }
+    const mode: "staged" | "all" = entries.some((entry) => entry.section === "staged") ? "staged" : "all"
+    const cwd = state.cwd ?? overview.root ?? state.directory
+    state.action = "commitPush"
+    state.notice = undefined
+    bump(state)
+    let committed = false
+    let failure: string | undefined
+    try {
+      await call<unknown>(state, "commit", { cwd, message, amend: false, all: mode === "all" })
+      committed = true
+      commitEditor.SetText("")
+      await call<unknown>(state, "push", { cwd, force: false })
+    } catch (error) {
+      failure = errorMessage(error)
+    }
+    await refresh(state)
+    state.action = undefined
+    state.notice = failure
+      ? { tone: "danger", text: committed ? `已提交但推送失败：${failure}` : `提交并推送失败：${failure}` }
+      : { tone: "success", text: "提交并推送完成" }
+    bump(state)
   }
 
   async function createBranchAction(state: State) {
@@ -633,6 +697,106 @@ export default plugin.defineWindow((ctx) => {
         ? { tone: "success", text: `已取消删除分支 ${branch.name}` }
         : { tone: "success", text: `已删除分支 ${branch.name}` }
     bump(state)
+  }
+
+  async function openMoreMenu(state: State) {
+    if (state.action || state.refreshing) return
+    const overview = state.overview
+    if (!overview) return
+    const items: MenuEntry[] = [
+      {
+        id: "stash",
+        title: "暂存当前改动（stash）",
+        icon: "archive",
+        enabled: (overview.files?.length ?? 0) > 0,
+      },
+      {
+        id: "stash-pop",
+        title: "恢复最近 stash（pop）",
+        icon: "expand",
+        detail: overview.stashes > 0 ? `${overview.stashes} 个` : "没有 stash",
+        enabled: overview.stashes > 0,
+      },
+      { kind: "separator" },
+      {
+        id: "force-push",
+        title: "强制推送（--force-with-lease）",
+        icon: "cloud-upload",
+        danger: true,
+        enabled: !!overview.branch,
+      },
+    ]
+    const choice = await Menu.OpenAsync({ anchorKey: "git-more", items })
+    if (choice === "stash") {
+      await runOperation(state, "stash", "暂存改动", (cwd) => call<unknown>(state, "stash", { cwd }), "已暂存当前改动")
+    } else if (choice === "stash-pop") {
+      await runOperation(state, "stashPop", "恢复 stash", (cwd) => call<unknown>(state, "stashPop", { cwd }), "已恢复最近 stash")
+    } else if (choice === "force-push") {
+      const ok = await Dialog.ConfirmAsync({
+        title: "强制推送当前分支？",
+        body: "将使用 --force-with-lease 重写远端分支；若远端有新提交可能被覆盖。仅在确认需要重写远端历史时使用。",
+        confirmLabel: "强制推送",
+        cancelLabel: "取消",
+        destructive: true,
+      })
+      if (ok) {
+        await runOperation(
+          state,
+          "forcePush",
+          "强制推送",
+          (cwd) => call<unknown>(state, "push", { cwd, force: true }),
+          "已强制推送",
+        )
+      }
+    }
+  }
+
+  async function openBranchMenu(state: State, branch: Branch, anchorKey: string) {
+    if (state.action || state.refreshing || branch.current) return
+    const current = state.overview?.branch ?? null
+    const items: MenuEntry[] = [
+      {
+        id: "merge",
+        title: `合并到当前分支${current ? `（${current}）` : ""}`,
+        icon: "arrow-down",
+        enabled: !!current,
+      },
+      {
+        id: "rebase",
+        title: `将当前分支变基到 ${branch.name}`,
+        icon: "arrow-up",
+        enabled: !!current,
+      },
+    ]
+    if (!branch.remote && !branch.worktree) {
+      items.push({ kind: "separator" })
+      items.push({
+        id: "delete",
+        title: `删除本地分支 ${branch.name}`,
+        icon: "trash",
+        danger: true,
+      })
+    }
+    const choice = await Menu.OpenAsync({ anchorKey, items })
+    if (choice === "merge") {
+      await runOperation(
+        state,
+        "merge",
+        `合并 ${branch.name}`,
+        (cwd) => call<unknown>(state, "merge", { cwd, ref: branch.name }),
+        `已将 ${branch.name} 合并到当前分支`,
+      )
+    } else if (choice === "rebase") {
+      await runOperation(
+        state,
+        "rebase",
+        `变基到 ${branch.name}`,
+        (cwd) => call<unknown>(state, "rebase", { cwd, ref: branch.name }),
+        `已将当前分支变基到 ${branch.name}`,
+      )
+    } else if (choice === "delete") {
+      await deleteBranchAction(state, branch)
+    }
   }
 
   async function pollState(state: State) {
@@ -824,6 +988,18 @@ export default plugin.defineWindow((ctx) => {
               void refresh(state)
             }),
           }),
+          ui.iconButton({
+            key: "git-more",
+            icon: "outline-dots",
+            label: "更多 Git 操作",
+            help: "更多 Git 操作：stash / 恢复 stash / 强制推送",
+            size: "small",
+            variant: "ghost",
+            disabled: !overview || busy,
+            onPress: view.Handler(() => {
+              void openMoreMenu(state)
+            }),
+          }),
         ]),
       ]),
     ])
@@ -1006,6 +1182,21 @@ export default plugin.defineWindow((ctx) => {
             },
           }),
         )
+        actions.push(
+          ui.iconButton({
+            key: `discard:${entry.key}`,
+            icon: "outline-undo",
+            label: "丢弃修改",
+            help: entry.file.untracked ? "删除未跟踪文件（不可恢复）" : "丢弃此文件的未暂存修改（不可恢复）",
+            size: "small",
+            variant: "ghost",
+            color: "status-danger",
+            disabled: busy,
+            onPress: () => {
+              void discardEntries(state, [entry])
+            },
+          }),
+        )
       } else {
         actions.push(
           ui.iconButton({
@@ -1154,6 +1345,21 @@ export default plugin.defineWindow((ctx) => {
           ui.text(group.title, { size: 11, weight: "semibold", color: "text-weak" }),
           ui.badge({ text: String(group.items.length), variant: "subtle", mono: true }),
           ui.spacer({ grow: 1 }),
+          ...(group.section === "unstaged"
+            ? [
+                ui.button({
+                  key: `bulk-discard:${group.section}`,
+                  text: "全部丢弃",
+                  icon: "outline-undo",
+                  size: "small",
+                  variant: "ghost",
+                  disabled: busy,
+                  onPress: () => {
+                    void discardEntries(state, group.items)
+                  },
+                }) as UiNode,
+              ]
+            : []),
           ui.button({
             key: `bulk:${group.section}`,
             text: bulkText,
@@ -1214,6 +1420,19 @@ export default plugin.defineWindow((ctx) => {
           loading: state.action === "commitAll",
           onPress: view.Handler(() => {
             void commitChanges(state, "all")
+          }),
+        }),
+        ui.button({
+          key: "commit-push",
+          text: "提交并推送",
+          icon: "cloud-upload",
+          size: "small",
+          variant: "neutral",
+          help: "有已暂存内容时提交已暂存，否则提交全部；提交成功后立即推送",
+          disabled: busy || entries.length === 0,
+          loading: state.action === "commitPush",
+          onPress: view.Handler(() => {
+            void commitAndPush(state)
           }),
         }),
         ui.button({
@@ -1483,6 +1702,23 @@ export default plugin.defineWindow((ctx) => {
           disabled: busy,
           onPress: () => {
             void deleteBranchAction(state, branch)
+          },
+        }),
+      )
+    }
+    if (!branch.current) {
+      const anchor = `more:${key}`
+      actions.push(
+        ui.iconButton({
+          key: anchor,
+          icon: "outline-dots",
+          label: `更多分支操作 ${branch.name}`,
+          help: "合并 / 变基 / 删除此分支",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: () => {
+            void openBranchMenu(state, branch, anchor)
           },
         }),
       )
