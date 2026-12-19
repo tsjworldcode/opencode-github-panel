@@ -2,10 +2,40 @@
 
 A Git and GitHub side panel for OpenCode Desktop, in the spirit of GitLens.
 
-## OpenCode Desktop V2 fork (lite GUI)
+**Public OpenCode Desktop V2 fork** — current version **0.7.0** (`package.json` / `gui/plugin.toml`), maintained by
+[tsjworldcode](https://github.com/tsjworldcode). Based on the original
+[neriousy/opencode-github-panel](https://github.com/neriousy/opencode-github-panel) (MIT). Releases and the full
+changelog of this fork live at [tsjworldcode/opencode-github-panel](https://github.com/tsjworldcode/opencode-github-panel).
 
-This fork keeps the original server part and adds a Psychoscript GUI plugin in `gui/` (`gui/plugin.toml`), because
-OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V2 GUI is still a lite version:
+## Quick start — OpenCode Desktop V2
+
+OpenCode Desktop V2 (2.6.4) no longer loads the legacy Electron `.cjs` GUI bundle. This fork keeps the original
+server part and ships a Psychoscript GUI in `gui/` (`gui/plugin.toml`, entry `gui/init.ts`); `./gui-experimental`
+in `package.json` points at that manifest.
+
+Requirements: OpenCode Desktop V2, `git`, and for GitHub features `gh` installed and signed in (`gh auth login`).
+
+```sh
+# Install from GitHub (recommended)
+opencode plugin add github:tsjworldcode/opencode-github-panel
+```
+
+Or clone the repository and list its local folder in `~/.config/opencode/opencode.json` (Windows:
+`%USERPROFILE%\.config\opencode\opencode.json`):
+
+```jsonc
+{
+  "plugins": ["/path/to/opencode-github-panel"]
+}
+```
+
+The V2 GUI requests `capabilities = ["server-write"]` and one persistent store `prefs`; OpenCode shows an
+approval/enable prompt after the first install or when the plugin updates. V1 users can keep the original upstream
+project. The GitHub Agent tools from the server part remain unchanged and work with the same `github_panel` tools.
+
+## OpenCode Desktop V2 fork features
+
+The V2 GUI covers the daily Git and GitHub workflow:
 
 - **Fetch / Pull / Push**: buttons in the panel header (requires the `server-write` capability); results and git errors
   show in a notice row and the repository state refreshes afterwards.
@@ -85,11 +115,8 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   header show the current session's branch and working-tree summary (changed files, ahead/behind, stash count);
   clicking opens the full Git panel on the right.
 
-The GitHub issue/PR tools from the server part remain unchanged. Install the fork with:
-
-```sh
-opencode plugin add github:tsjworldcode/opencode-github-panel
-```
+The GitHub issue/PR tools from the server part remain unchanged and install with the same plugin (see
+[Quick start](#quick-start--opencode-desktop-v2) above).
 
 The legacy SolidJS GUI source under `src/` and `dist/gui-experimental.cjs` is kept for reference and V1 builds only.
 

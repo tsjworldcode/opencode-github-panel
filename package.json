@@ -1,10 +1,12 @@
 {
   "name": "opencode-github-panel",
   "version": "0.7.0",
-  "description": "Git and GitHub for OpenCode Desktop: commit graph, branches, pull requests, reviews, CI, issues, triage and agent tools with an approval queue",
+  "description": "Git and GitHub side panel for OpenCode Desktop (V2 Psychoscript GUI fork): commit graph, branches, PRs, reviews, CI, issues, inbox, triage and Agent approvals",
   "keywords": [
     "opencode",
     "opencode-plugin",
+    "opencode-desktop",
+    "psychoscript",
     "github",
     "git",
     "pull-requests",
@@ -13,14 +15,17 @@
     "triage"
   ],
   "license": "MIT",
-  "author": "neriousy",
-  "homepage": "https://github.com/neriousy/opencode-github-panel#readme",
+  "author": "tsjworldcode (fork of neriousy/opencode-github-panel)",
+  "contributors": [
+    "neriousy"
+  ],
+  "homepage": "https://github.com/tsjworldcode/opencode-github-panel#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/neriousy/opencode-github-panel.git"
+    "url": "git+https://github.com/tsjworldcode/opencode-github-panel.git"
   },
   "bugs": {
-    "url": "https://github.com/neriousy/opencode-github-panel/issues"
+    "url": "https://github.com/tsjworldcode/opencode-github-panel/issues"
   },
   "type": "module",
   "exports": {
