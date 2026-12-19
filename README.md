@@ -2,7 +2,7 @@
 
 A Git and GitHub side panel for OpenCode Desktop, in the spirit of GitLens.
 
-**Public OpenCode Desktop V2 fork** — current version **0.7.2** (`package.json` / `gui/plugin.toml`), maintained by
+**Public OpenCode Desktop V2 fork** — current version **0.7.3** (`package.json` / `gui/plugin.toml`), maintained by
 [tsjworldcode](https://github.com/tsjworldcode). Based on the original
 [neriousy/opencode-github-panel](https://github.com/neriousy/opencode-github-panel) (MIT). Releases and the full
 changelog of this fork live at [tsjworldcode/opencode-github-panel](https://github.com/tsjworldcode/opencode-github-panel).
