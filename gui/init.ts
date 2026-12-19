@@ -1,7 +1,27 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { layout, type GraphRow } from "./graph"
-import type { Branch, Commit, CommitDetails, FileChange, Issues, ItemDetail, Overview, Pulls, Ref } from "./types"
+import type {
+  AgentAction,
+  AgentQueue,
+  Branch,
+  ChangedFile,
+  Commit,
+  CommitDetails,
+  FileChange,
+  Issues,
+  ItemDetail,
+  Overview,
+  Pulls,
+  Ref,
+  Reviews,
+  Run,
+  RunDetails,
+  SearchItem,
+  SearchPage,
+  Stash,
+  Worktree,
+} from "./types"
 
 // Minimal V2 (Psychoscript) GUI for the existing github-panel server part.
 // Read-only by design: history, branches and working-tree changes come from the server's `github-panel` RPC.
@@ -10,10 +30,12 @@ const COMMIT_LIMIT = 80
 const DIFF_PREVIEW_LINES = 400
 const REFRESH_AFTER_MS = 10_000
 
-type Tab = "changes" | "history" | "branches" | "pulls" | "issues"
+type Tab = "changes" | "history" | "branches" | "pulls" | "issues" | "agent"
 type Scope = "current" | "local" | "all"
 type IssuesFilter = "open" | "closed" | "all"
 type Section = "conflict" | "staged" | "unstaged"
+type ReviewEvent = "COMMENT" | "APPROVE" | "REQUEST_CHANGES"
+type MergeMethod = "merge" | "squash" | "rebase"
 type GitAction = "fetch" | "pull" | "push"
 
 interface Notice {
@@ -53,6 +75,7 @@ const TABS: { id: Tab; label: string; icon: IconName }[] = [
 const GITHUB_TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "pulls", label: "PR", icon: "review" },
   { id: "issues", label: "Issue", icon: "bubble-5" },
+  { id: "agent", label: "审批", icon: "checklist" },
 ]
 
 const SCOPES: { id: Scope; label: string }[] = [
@@ -67,8 +90,8 @@ const ISSUES_FILTERS: { id: IssuesFilter; label: string }[] = [
   { id: "all", label: "全部" },
 ]
 
-function isGithubTab(tab: Tab): tab is "pulls" | "issues" {
-  return tab === "pulls" || tab === "issues"
+function isGithubTab(tab: Tab): tab is "pulls" | "issues" | "agent" {
+  return tab === "pulls" || tab === "issues" || tab === "agent"
 }
 
 const LANE_COLORS: Color[] = [
@@ -109,11 +132,45 @@ interface GithubDetail {
   loading: boolean
   error?: string
   item?: ItemDetail
+  files?: ChangedFile[]
+  filesLoading?: boolean
+  filesError?: string
+  selectedFile?: string
+  reviews?: Reviews
+  reviewsLoading?: boolean
+  reviewsError?: string
+  mergeMethod?: MergeMethod
+  deleteBranch?: boolean
+  reviewEvent?: ReviewEvent
+  ciRuns?: Run[]
+  ciLoading?: boolean
+  ciError?: string
+  activeRunId?: number
+  runDetails?: Record<number, RunDetails>
+  runDetailsLoading?: Record<number, boolean>
+  runDetailsError?: Record<number, string>
+  logs?: Record<number, string>
+  logLoading?: Record<number, boolean>
+  logError?: Record<number, string>
+}
+
+interface SearchState {
+  query: string
+  items: SearchItem[]
+  total: number
+  cursor: string | null
+  loading: boolean
+  error?: string
 }
 
 function remoteLocalName(name: string): string {
   const slash = name.indexOf("/")
   return slash === -1 ? name : name.slice(slash + 1)
+}
+
+/** 逗号（中英文）分隔的文本转去重列表：用于标签、指派人等多值输入。 */
+function splitList(value: string): string[] {
+  return [...new Set(value.split(/[,，\n]+/).map((part) => part.trim()).filter(Boolean))]
 }
 
 function githubStateLabel(state: "OPEN" | "CLOSED" | "MERGED", draft = false): string {
@@ -143,6 +200,102 @@ function checkLabel(state: "success" | "failure" | "pending" | "skipped"): strin
   if (state === "failure") return "失败"
   if (state === "pending") return "进行中"
   return "跳过"
+}
+
+function agentKindLabel(kind: string): string {
+  switch (kind) {
+    case "comment":
+      return "评论"
+    case "close":
+      return "关闭"
+    case "reopen":
+      return "重开"
+    case "label":
+      return "标签"
+    case "assign":
+      return "指派"
+    case "uncomment":
+      return "删除评论"
+    default:
+      return kind
+  }
+}
+
+function agentStatusLabel(status: string): string {
+  switch (status) {
+    case "proposed":
+      return "待审批"
+    case "approved":
+      return "已批准"
+    case "running":
+      return "执行中"
+    case "done":
+      return "已完成"
+    case "failed":
+      return "失败"
+    case "skipped":
+      return "已跳过"
+    case "undone":
+      return "已撤销"
+    default:
+      return status
+  }
+}
+
+function agentStatusVariant(status: string): "neutral" | "accent" | "subtle" | "warning" | "danger" | "success" {
+  if (status === "proposed") return "warning"
+  if (status === "approved") return "accent"
+  if (status === "running") return "accent"
+  if (status === "done") return "success"
+  if (status === "failed") return "danger"
+  if (status === "undone") return "neutral"
+  return "subtle"
+}
+
+function agentPayloadSummary(action: AgentAction): string {
+  const payload = action.payload ?? {}
+  const parts: string[] = []
+  if (payload.body) parts.push(payload.body)
+  if (payload.reason) parts.push(`原因：${payload.reason}${payload.duplicateOf ? ` #${payload.duplicateOf}` : ""}`)
+  if (payload.add?.length) parts.push(`添加：${payload.add.join(", ")}`)
+  if (payload.remove?.length) parts.push(`移除：${payload.remove.join(", ")}`)
+  if (payload.command) parts.push(`命令：${payload.command}`)
+  return parts.join(" · ")
+}
+
+function ciRunLabel(run: Run): string {
+  if (run.status === "completed") {
+    if (run.conclusion === "success") return "成功"
+    if (run.conclusion === "failure") return "失败"
+    if (run.conclusion === "cancelled") return "已取消"
+    if (run.conclusion === "skipped") return "跳过"
+    return run.conclusion || "已完成"
+  }
+  if (run.status === "in_progress") return "运行中"
+  if (run.status === "queued" || run.status === "waiting" || run.status === "requested") return "排队中"
+  return run.status || "未知"
+}
+
+function ciRunVariant(run: Run): "neutral" | "accent" | "warning" | "danger" | "success" {
+  if (run.status !== "completed") return "accent"
+  if (run.conclusion === "success") return "success"
+  if (run.conclusion === "failure" || run.conclusion === "timed_out" || run.conclusion === "startup_failure") return "danger"
+  if (run.conclusion === "cancelled") return "warning"
+  return "neutral"
+}
+
+function ciJobVariant(job: { status: string; conclusion: string }): "neutral" | "accent" | "warning" | "danger" | "success" {
+  if (job.status !== "completed") return "accent"
+  if (job.conclusion === "success") return "success"
+  if (job.conclusion === "failure" || job.conclusion === "timed_out") return "danger"
+  if (job.conclusion === "cancelled") return "warning"
+  return "neutral"
+}
+
+function clipCiLog(text: string): string {
+  const lines = text.split(/\r?\n/)
+  if (lines.length <= 300) return text
+  return `… 仅显示最后 300 行（共 ${lines.length} 行）\n${lines.slice(-300).join("\n")}`
 }
 
 interface State {
@@ -181,7 +334,19 @@ interface State {
   issuesLoading: boolean
   issuesError?: string
   issuesFilter: IssuesFilter
+  pullSearch?: SearchState
+  issueSearch?: SearchState
+  issueFormOpen?: boolean
+  agentQueue?: AgentQueue
+  agentLoading: boolean
+  agentError?: string
   detail?: GithubDetail
+  stashes?: Stash[]
+  stashesLoading: boolean
+  stashesError?: string
+  worktrees?: Worktree[]
+  worktreesLoading: boolean
+  worktreesError?: string
 }
 
 function createState(sessionId: string, directory: string): State {
@@ -205,6 +370,9 @@ function createState(sessionId: string, directory: string): State {
     pullsLoading: false,
     issuesLoading: false,
     issuesFilter: "open",
+    agentLoading: false,
+    stashesLoading: false,
+    worktreesLoading: false,
   }
 }
 
@@ -337,6 +505,10 @@ export default plugin.defineWindow((ctx) => {
   const System = ctx.GetService("System")
   const redraw = ctx.CreateSignal()
   const commitEditor = ctx.CreateEditor("")
+  const commentEditor = ctx.CreateEditor("")
+  const reviewEditor = ctx.CreateEditor("")
+  const issueTitleEditor = ctx.CreateEditor("")
+  const issueBodyEditor = ctx.CreateEditor("")
   const states = new Map<string, State>()
   let chromeVersion = 0
   const prefs = Store.Value<{ showGithub?: boolean }>("prefs", { showGithub: true })
@@ -361,11 +533,13 @@ export default plugin.defineWindow((ctx) => {
 
   prefs.Changed.Connect(applyGithubVisibility)
 
-  // 输入提交说明时宿主不会自动重绘面板：监听编辑器变化，刷新面板以同步文字、占位符与按钮状态。
-  commitEditor.Changed.Connect(() => {
-    for (const state of states.values()) state.version++
-    redraw.Fire()
-  })
+  // 输入提交说明/评论/审查等文本时宿主不会自动重绘面板：监听编辑器变化，刷新面板以同步文字、占位符与按钮状态。
+  for (const editor of [commitEditor, commentEditor, reviewEditor, issueTitleEditor, issueBodyEditor]) {
+    editor.Changed.Connect(() => {
+      for (const state of states.values()) state.version++
+      redraw.Fire()
+    })
+  }
 
   function setDiffDoc(state: State, text: string | undefined) {
     state.diffDoc?.Close()
@@ -510,6 +684,31 @@ export default plugin.defineWindow((ctx) => {
       state.loading = false
       bump(state)
     }
+  }
+
+  async function runTask(
+    state: State,
+    id: string,
+    label: string,
+    work: () => Promise<unknown>,
+    successText?: string,
+  ): Promise<boolean> {
+    if (state.action || state.refreshing) return false
+    state.action = id
+    state.notice = undefined
+    bump(state)
+    let failure: string | undefined
+    try {
+      await work()
+    } catch (error) {
+      failure = errorMessage(error)
+    }
+    state.action = undefined
+    state.notice = failure
+      ? { tone: "danger", text: `${label}失败：${failure}` }
+      : { tone: "success", text: successText ?? `${label}完成` }
+    bump(state)
+    return !failure
   }
 
   async function runOperation(
@@ -832,9 +1031,11 @@ export default plugin.defineWindow((ctx) => {
     if (choice === "toggle-github") {
       setGithubEnabled(!githubEnabled())
     } else if (choice === "stash") {
-      await runOperation(state, "stash", "暂存改动", (cwd) => call<unknown>(state, "stash", { cwd }), "已暂存当前改动")
+      const ok = await runOperation(state, "stash", "暂存改动", (cwd) => call<unknown>(state, "stash", { cwd }), "已暂存当前改动")
+      if (ok) void loadStashes(state)
     } else if (choice === "stash-pop") {
-      await runOperation(state, "stashPop", "恢复 stash", (cwd) => call<unknown>(state, "stashPop", { cwd }), "已恢复最近 stash")
+      const ok = await runOperation(state, "stashPop", "恢复 stash", (cwd) => call<unknown>(state, "stashPop", { cwd }), "已恢复最近 stash")
+      if (ok) void loadStashes(state)
     } else if (choice === "force-push") {
       const ok = await Dialog.ConfirmAsync({
         title: "强制推送当前分支？",
@@ -946,33 +1147,1003 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  async function loadPrExtras(state: State, detail: GithubDetail, fresh = false) {
+    const isCurrent = () => state.detail === detail
+    const item = detail.item
+    detail.filesLoading = true
+    detail.reviewsLoading = true
+    detail.filesError = undefined
+    detail.reviewsError = undefined
+    if (item?.pr?.checks?.length) {
+      detail.ciLoading = true
+      detail.ciError = undefined
+    }
+    bump(state)
+    const [filesResult, reviewsResult, runsResult] = await Promise.allSettled([
+      call<ChangedFile[]>(state, "prFiles", { repo: detail.repo, number: detail.number, head: item?.pr?.head }),
+      call<Reviews>(state, "reviews", { repo: detail.repo, number: detail.number }),
+      item?.pr?.checks?.length
+        ? call<Run[]>(state, "runs", { repo: detail.repo, branch: item.pr.head, fresh })
+        : Promise.resolve(undefined),
+    ])
+    if (!isCurrent()) return
+    detail.filesLoading = false
+    detail.reviewsLoading = false
+    if (filesResult.status === "fulfilled") detail.files = filesResult.value ?? []
+    else detail.filesError = errorMessage(filesResult.reason)
+    if (reviewsResult.status === "fulfilled") detail.reviews = reviewsResult.value
+    else detail.reviewsError = errorMessage(reviewsResult.reason)
+    if (item?.pr?.checks?.length) {
+      detail.ciLoading = false
+      if (runsResult.status === "fulfilled") detail.ciRuns = runsResult.value ?? []
+      else detail.ciError = errorMessage(runsResult.reason)
+    }
+    bump(state)
+  }
+
   async function loadGithubDetail(state: State, kind: "pr" | "issue", repo: string, number: number, fresh = false) {
     const key = `${repo}#${number}`
-    if (state.detail?.key === key && state.detail.loading) return
-    state.detail = { key, kind, repo, number, loading: true }
+    const existing = state.detail?.key === key ? state.detail : undefined
+    if (existing?.loading) return
+    const detail: GithubDetail =
+      existing ??
+      ({
+        key,
+        kind,
+        repo,
+        number,
+        loading: true,
+        mergeMethod: "merge",
+        deleteBranch: false,
+        reviewEvent: "COMMENT",
+      } satisfies GithubDetail)
+    detail.kind = kind
+    detail.repo = repo
+    detail.number = number
+    detail.loading = true
+    detail.error = undefined
+    state.detail = detail
     bump(state)
     try {
       const item = await call<ItemDetail>(state, "item", { repo, number, fresh })
-      if (state.detail?.key === key) {
-        state.detail = { key, kind, repo, number, loading: false, item }
-        bump(state)
-      }
+      if (state.detail !== detail) return
+      detail.item = item
+      detail.loading = false
+      bump(state)
+      if (kind === "pr") await loadPrExtras(state, detail, fresh)
     } catch (error) {
-      if (state.detail?.key === key) {
-        state.detail = { key, kind, repo, number, loading: false, error: errorMessage(error) }
+      if (state.detail === detail) {
+        detail.loading = false
+        detail.error = errorMessage(error)
         bump(state)
       }
     }
   }
 
-  function openGithubItem(state: State, kind: "pr" | "issue", number: number) {
-    const repo = githubRepo(state)
+  function openGithubItem(state: State, kind: "pr" | "issue", number: number, repoOverride?: string) {
+    const repo = repoOverride ?? githubRepo(state)
     if (!repo) {
       state.notice = { tone: "danger", text: "未检测到 GitHub 远程仓库，无法读取详情" }
       bump(state)
       return
     }
     void loadGithubDetail(state, kind, repo, number, false)
+  }
+
+  async function commentAction(state: State) {
+    const detail = state.detail
+    if (!detail || !detail.item || state.action || state.refreshing) return
+    const body = commentEditor.Text().trim()
+    if (!body) {
+      state.notice = { tone: "danger", text: "请输入评论内容" }
+      bump(state)
+      commentEditor.Focus()
+      return
+    }
+    const ok = await runTask(
+      state,
+      "comment",
+      "发表评论",
+      () => call<unknown>(state, "comment", { repo: detail.repo, number: detail.number, kind: detail.kind, body }),
+      "评论已发表",
+    )
+    if (ok) {
+      commentEditor.SetText("")
+      await loadGithubDetail(state, detail.kind, detail.repo, detail.number, true)
+    }
+  }
+
+  async function submitReviewAction(state: State) {
+    const detail = state.detail
+    if (!detail || detail.kind !== "pr" || !detail.item || state.action || state.refreshing) return
+    const event = detail.reviewEvent ?? "COMMENT"
+    const body = reviewEditor.Text().trim()
+    if (event !== "APPROVE" && !body) {
+      state.notice = { tone: "danger", text: event === "REQUEST_CHANGES" ? "请求修改时请填写审查说明" : "请输入审查意见（Approve 可留空）" }
+      bump(state)
+      reviewEditor.Focus()
+      return
+    }
+    const label = event === "APPROVE" ? "通过审查" : event === "REQUEST_CHANGES" ? "请求修改" : "评论审查"
+    const ok = await runTask(
+      state,
+      "review",
+      label,
+      () => call<unknown>(state, "submitReview", { repo: detail.repo, number: detail.number, event, body }),
+      `已提交审查：${label}`,
+    )
+    if (ok) {
+      reviewEditor.SetText("")
+      await loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+    }
+  }
+
+  async function toggleDraftAction(state: State) {
+    const detail = state.detail
+    if (!detail || detail.kind !== "pr" || !detail.item || state.action || state.refreshing) return
+    const next = !detail.item.draft
+    const ok = await runTask(
+      state,
+      "setDraft",
+      next ? "转为草稿" : "标记为就绪",
+      () => call<unknown>(state, "setDraft", { repo: detail.repo, number: detail.number, draft: next }),
+      next ? "已转为草稿" : "已标记为就绪",
+    )
+    if (ok) {
+      await loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+      if (state.pulls) await loadPulls(state, true)
+    }
+  }
+
+  async function closeOrReopenItem(state: State) {
+    const detail = state.detail
+    const item = detail?.item
+    if (!detail || !item || state.action || state.refreshing) return
+    if (item.state === "MERGED") return
+    const reopen = item.state === "CLOSED"
+    let reason: "completed" | "not_planned" | undefined
+    if (!reopen) {
+      if (item.kind === "issue") {
+        const chosen = await Dialog.SelectAsync({
+          title: `关闭 Issue #${item.number}`,
+          body: "选择关闭原因",
+          value: "completed",
+          options: [
+            { value: "completed", label: "已完成（completed）" },
+            { value: "not_planned", label: "不计划处理（not_planned）" },
+          ],
+        })
+        if (!chosen) return
+        reason = chosen === "not_planned" ? "not_planned" : "completed"
+      } else {
+        const confirmed = await Dialog.ConfirmAsync({
+          title: `关闭 PR #${item.number}？`,
+          body: "关闭后可在详情页重新打开；不会合并该 PR。",
+          confirmLabel: "关闭 PR",
+          cancelLabel: "取消",
+          destructive: true,
+        })
+        if (!confirmed) return
+      }
+    }
+    const ok = await runTask(
+      state,
+      reopen ? "reopenItem" : "closeItem",
+      reopen ? "重开" : "关闭",
+      () =>
+        call<unknown>(state, "setState", {
+          repo: detail.repo,
+          number: detail.number,
+          kind: detail.kind,
+          open: reopen,
+          ...(reason ? { reason } : {}),
+        }),
+      reopen ? "已重新打开" : "已关闭",
+    )
+    if (ok) {
+      await loadGithubDetail(state, detail.kind, detail.repo, detail.number, true)
+      if (detail.kind === "pr") {
+        if (state.pulls) await loadPulls(state, true)
+      } else if (state.issues) {
+        await loadIssues(state, true)
+      }
+    }
+  }
+
+  async function replyThreadAction(state: State, threadId: string) {
+    const detail = state.detail
+    if (!detail || detail.kind !== "pr" || state.action || state.refreshing) return
+    const body = await Dialog.PromptAsync({
+      title: "回复审查评论",
+      body: `${detail.repo}#${detail.number}`,
+      placeholder: "输入回复内容",
+      confirmLabel: "回复",
+      cancelLabel: "取消",
+    })
+    const trimmed = body?.trim()
+    if (!trimmed) return
+    const ok = await runTask(
+      state,
+      "replyThread",
+      "回复审查评论",
+      () => call<unknown>(state, "replyThread", { repo: detail.repo, number: detail.number, thread: threadId, body: trimmed }),
+      "回复已发表",
+    )
+    if (ok) await loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+  }
+
+  async function toggleThreadResolved(state: State, threadId: string, resolved: boolean) {
+    const detail = state.detail
+    if (!detail || detail.kind !== "pr" || state.action || state.refreshing) return
+    const ok = await runTask(
+      state,
+      "resolveThread",
+      resolved ? "标记已解决" : "重新打开讨论",
+      () => call<unknown>(state, "resolveThread", { repo: detail.repo, number: detail.number, thread: threadId, resolved }),
+      resolved ? "讨论已标记为解决" : "讨论已重新打开",
+    )
+    if (ok) await loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+  }
+
+  async function mergePullRequestAction(state: State) {
+    const detail = state.detail
+    const item = detail?.item
+    if (!detail || detail.kind !== "pr" || !item || state.action || state.refreshing) return
+    if (item.state !== "OPEN") return
+    const method = detail.mergeMethod ?? "merge"
+    const deleteBranch = !!detail.deleteBranch
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `合并 PR #${item.number}？`,
+      body: `仓库：${detail.repo}\n方式：${method}${deleteBranch ? "\n合并后删除分支" : ""}`,
+      confirmLabel: "合并 PR",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      "mergePr",
+      `合并 PR #${item.number}`,
+      (cwd) => call<unknown>(state, "mergePr", { cwd, repo: detail.repo, number: detail.number, method, deleteBranch }),
+      `PR #${item.number} 已合并`,
+    )
+    if (ok) {
+      state.pulls = undefined
+      await Promise.all([loadGithubDetail(state, "pr", detail.repo, detail.number, true), loadPulls(state, true)])
+    }
+  }
+
+  /** 编辑 Issue/PR 的标题、正文、标签、指派人或里程碑；通过 gh edit 写回 GitHub。 */
+  async function editItemAction(state: State, detail: GithubDetail) {
+    const item = detail.item
+    if (!item || state.action || state.refreshing) return
+    const choice = await Menu.OpenAsync({
+      anchorKey: "gh-detail-more",
+      items: [
+        { id: "title", title: "编辑标题", icon: "edit" },
+        { id: "body", title: "编辑正文", icon: "comment" },
+        { id: "labels", title: "管理标签", icon: "checklist", detail: item.labels.length > 0 ? `${item.labels.length} 个` : "无" },
+        { id: "assignees", title: "管理指派人", icon: "check", detail: item.assignees.length > 0 ? item.assignees.join(", ") : "无" },
+        { id: "milestone", title: "设置里程碑", icon: "circle-check", detail: item.milestone ?? "无" },
+      ],
+    })
+    if (!choice) return
+    const base = {
+      repo: detail.repo,
+      number: detail.number,
+      kind: detail.kind,
+      addLabels: [] as string[],
+      removeLabels: [] as string[],
+      addAssignees: [] as string[],
+      removeAssignees: [] as string[],
+      addReviewers: [] as string[],
+      removeReviewers: [] as string[],
+    }
+    let request: Record<string, unknown> | undefined
+    if (choice === "title") {
+      const title = await Dialog.PromptAsync({
+        title: "编辑标题",
+        body: `${detail.repo}#${detail.number}`,
+        initial: item.title,
+        confirmLabel: "保存",
+        cancelLabel: "取消",
+      })
+      if (title === null || title === undefined) return
+      const trimmed = title.trim()
+      if (!trimmed) {
+        state.notice = { tone: "danger", text: "标题不能为空" }
+        bump(state)
+        return
+      }
+      request = { ...base, title: trimmed }
+    } else if (choice === "body") {
+      const body = await Dialog.PromptAsync({
+        title: "编辑正文",
+        body: `${detail.repo}#${detail.number}`,
+        initial: item.body,
+        placeholder: "支持 Markdown；留空表示清空正文",
+        confirmLabel: "保存",
+        cancelLabel: "取消",
+      })
+      if (body === null || body === undefined) return
+      request = { ...base, body }
+    } else if (choice === "labels") {
+      const current = item.labels.map((label) => label.name).join(", ") || "无"
+      const add = await Dialog.PromptAsync({
+        title: "添加标签",
+        body: `当前标签：${current}\n多个标签用逗号分隔，留空表示不添加`,
+        confirmLabel: "下一步",
+        cancelLabel: "取消",
+      })
+      if (add === null || add === undefined) return
+      const remove = await Dialog.PromptAsync({
+        title: "移除标签",
+        body: `当前标签：${current}\n多个标签用逗号分隔，留空表示不移除`,
+        confirmLabel: "保存",
+        cancelLabel: "取消",
+      })
+      if (remove === null || remove === undefined) return
+      const addLabels = splitList(add)
+      const removeLabels = splitList(remove)
+      if (addLabels.length === 0 && removeLabels.length === 0) return
+      request = { ...base, addLabels, removeLabels }
+    } else if (choice === "assignees") {
+      const current = item.assignees.join(", ") || "无"
+      const add = await Dialog.PromptAsync({
+        title: "添加指派人",
+        body: `当前指派人：${current}\n多个 GitHub 用户名用逗号分隔，留空表示不添加`,
+        confirmLabel: "下一步",
+        cancelLabel: "取消",
+      })
+      if (add === null || add === undefined) return
+      const remove = await Dialog.PromptAsync({
+        title: "移除指派人",
+        body: `当前指派人：${current}\n多个 GitHub 用户名用逗号分隔，留空表示不移除`,
+        confirmLabel: "保存",
+        cancelLabel: "取消",
+      })
+      if (remove === null || remove === undefined) return
+      const addAssignees = splitList(add)
+      const removeAssignees = splitList(remove)
+      if (addAssignees.length === 0 && removeAssignees.length === 0) return
+      request = { ...base, addAssignees, removeAssignees }
+    } else if (choice === "milestone") {
+      const milestone = await Dialog.PromptAsync({
+        title: "设置里程碑",
+        body: `当前里程碑：${item.milestone ?? "无"}\n填写里程碑名称；留空表示移除里程碑`,
+        initial: item.milestone ?? "",
+        confirmLabel: "保存",
+        cancelLabel: "取消",
+      })
+      if (milestone === null || milestone === undefined) return
+      request = { ...base, milestone: milestone.trim() || null }
+    }
+    if (!request) return
+    const ok = await runTask(
+      state,
+      "editItem",
+      "保存修改",
+      () => call<unknown>(state, "edit", request),
+      "已保存修改",
+    )
+    if (ok) {
+      await loadGithubDetail(state, detail.kind, detail.repo, detail.number, true)
+      if (detail.kind === "pr") {
+        if (state.pulls) await loadPulls(state, true)
+      } else if (state.issues) {
+        await loadIssues(state, true)
+      }
+    }
+  }
+
+  async function checkoutPrAction(state: State) {
+    const detail = state.detail
+    const item = detail?.item
+    if (!detail || detail.kind !== "pr" || !item || state.action || state.refreshing) return
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `检出 PR #${item.number}？`,
+      body: `将拉取并切换到 ${detail.repo} 的 PR 分支（${item.pr?.head ?? "未知分支"}）；如有未提交修改，git 可能拒绝切换。`,
+      confirmLabel: "检出 PR",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      "checkoutPr",
+      `检出 PR #${item.number}`,
+      (cwd) => call<unknown>(state, "checkoutPr", { cwd, number: detail.number, repo: detail.repo }),
+      `已检出 PR #${item.number}`,
+    )
+    if (ok) await loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+  }
+
+  async function createIssueAction(state: State) {
+    if (state.action || state.refreshing) return
+    const title = issueTitleEditor.Text().trim()
+    const body = issueBodyEditor.Text()
+    if (!title) {
+      state.notice = { tone: "danger", text: "请输入 Issue 标题" }
+      bump(state)
+      issueTitleEditor.Focus()
+      return
+    }
+    const cwd = state.cwd ?? state.overview?.root ?? state.directory
+    state.action = "createIssue"
+    state.notice = undefined
+    bump(state)
+    let failure: string | undefined
+    let created = ""
+    try {
+      const result = await call<string>(state, "createIssue", { cwd, title, body })
+      created = typeof result === "string" ? result.trim() : ""
+    } catch (error) {
+      failure = errorMessage(error)
+    }
+    state.action = undefined
+    if (failure) {
+      state.notice = { tone: "danger", text: `创建 Issue 失败：${failure}` }
+      bump(state)
+      return
+    }
+    issueTitleEditor.SetText("")
+    issueBodyEditor.SetText("")
+    state.issueFormOpen = false
+    state.issuesFilter = "open"
+    state.notice = { tone: "success", text: created ? `Issue 已创建：${created}` : "Issue 已创建" }
+    await loadIssues(state, true)
+  }
+
+  async function loadCiRuns(state: State, detail: GithubDetail) {
+    if (detail.ciLoading) return
+    detail.ciLoading = true
+    detail.ciError = undefined
+    bump(state)
+    try {
+      const runs = await call<Run[]>(state, "runs", {
+        repo: detail.repo,
+        branch: detail.item?.pr?.head ?? null,
+        fresh: true,
+      })
+      if (state.detail !== detail) return
+      detail.ciRuns = runs ?? []
+    } catch (error) {
+      if (state.detail === detail) detail.ciError = errorMessage(error)
+    } finally {
+      if (state.detail === detail) {
+        detail.ciLoading = false
+        bump(state)
+      }
+    }
+  }
+
+  async function toggleCiRunDetails(state: State, detail: GithubDetail, runId: number) {
+    if (detail.activeRunId === runId) {
+      detail.activeRunId = undefined
+      bump(state)
+      return
+    }
+    detail.activeRunId = runId
+    if (!detail.runDetails?.[runId]) {
+      detail.runDetailsLoading = { ...(detail.runDetailsLoading ?? {}), [runId]: true }
+      if (detail.runDetailsError) {
+        detail.runDetailsError = { ...detail.runDetailsError }
+        delete detail.runDetailsError[runId]
+      }
+      bump(state)
+      try {
+        const result = await call<RunDetails>(state, "run", { repo: detail.repo, id: runId })
+        if (state.detail !== detail) return
+        detail.runDetails = { ...(detail.runDetails ?? {}), [runId]: result }
+      } catch (error) {
+        if (state.detail === detail) {
+          detail.runDetailsError = { ...(detail.runDetailsError ?? {}), [runId]: errorMessage(error) }
+        }
+      } finally {
+        if (state.detail === detail) {
+          detail.runDetailsLoading = { ...(detail.runDetailsLoading ?? {}), [runId]: false }
+          bump(state)
+        }
+      }
+    } else {
+      bump(state)
+    }
+  }
+
+  async function loadJobLog(state: State, detail: GithubDetail, jobId: number) {
+    if (detail.logLoading?.[jobId]) return
+    detail.logLoading = { ...(detail.logLoading ?? {}), [jobId]: true }
+    if (detail.logError) {
+      detail.logError = { ...detail.logError }
+      delete detail.logError[jobId]
+    }
+    bump(state)
+    try {
+      const text = await call<string>(state, "jobLog", { repo: detail.repo, job: jobId })
+      if (state.detail !== detail) return
+      detail.logs = { ...(detail.logs ?? {}), [jobId]: text ?? "" }
+    } catch (error) {
+      if (state.detail === detail) {
+        detail.logError = { ...(detail.logError ?? {}), [jobId]: errorMessage(error) }
+      }
+    } finally {
+      if (state.detail === detail) {
+        detail.logLoading = { ...(detail.logLoading ?? {}), [jobId]: false }
+        bump(state)
+      }
+    }
+  }
+
+  async function rerunAction(state: State, detail: GithubDetail, runId: number, failed: boolean) {
+    const ok = await runTask(
+      state,
+      "rerun",
+      failed ? "重跑失败任务" : "重跑全部任务",
+      () => call<unknown>(state, "rerun", { repo: detail.repo, id: runId, failed }),
+      failed ? "已请求重跑失败任务" : "已请求重跑全部任务",
+    )
+    if (ok) await loadCiRuns(state, detail)
+  }
+
+  async function cancelRunAction(state: State, detail: GithubDetail, runId: number) {
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `取消运行 #${runId}？`,
+      body: "取消正在排队或运行中的 workflow；已完成的步骤不会回滚。",
+      confirmLabel: "取消运行",
+      cancelLabel: "保留",
+      destructive: true,
+    })
+    if (!confirmed) return
+    const ok = await runTask(
+      state,
+      "cancelRun",
+      "取消运行",
+      () => call<unknown>(state, "cancelRun", { repo: detail.repo, id: runId }),
+      "已取消运行",
+    )
+    if (ok) await loadCiRuns(state, detail)
+  }
+
+  async function loadAgentQueue(state: State) {
+    if (state.agentLoading) return
+    state.agentLoading = true
+    state.agentError = undefined
+    bump(state)
+    try {
+      const queue = await call<AgentQueue>(state, "agentActions", {
+        sessionID: state.sessionId,
+        repo: githubRepo(state),
+      })
+      state.agentQueue = queue ?? { auto: false, actions: [] }
+    } catch (error) {
+      state.agentError = errorMessage(error)
+    } finally {
+      state.agentLoading = false
+      bump(state)
+    }
+  }
+
+  async function decideAgentActions(
+    state: State,
+    ids: string[] | null,
+    decision: "approve" | "skip" | "reset",
+    batch: string | null = null,
+  ) {
+    if (state.action || state.refreshing) return
+    const label = decision === "approve" ? "批准操作" : decision === "skip" ? "跳过操作" : "恢复待审批"
+    const success = decision === "approve" ? "已批准，操作将执行" : decision === "skip" ? "已跳过" : "已恢复为待审批"
+    const ok = await runTask(
+      state,
+      "agentDecide",
+      label,
+      () => call<unknown>(state, "agentDecide", { sessionID: state.sessionId, ids, batch, decision }),
+      success,
+    )
+    if (ok) await loadAgentQueue(state)
+  }
+
+  async function toggleAgentAuto(state: State, auto: boolean) {
+    if (state.action || state.refreshing) return
+    const ok = await runTask(
+      state,
+      "agentAuto",
+      auto ? "开启自动执行" : "关闭自动执行",
+      () => call<unknown>(state, "agentAuto", { sessionID: state.sessionId, auto }),
+      auto ? "已开启自动执行" : "已关闭自动执行",
+    )
+    if (ok) await loadAgentQueue(state)
+  }
+
+  /** 编辑待审批的 Agent 操作内容（评论正文、关闭原因、标签或指派列表），保存后仍需批准才会执行。 */
+  async function editAgentAction(state: State, action: AgentAction) {
+    if (state.action || state.refreshing || action.status !== "proposed") return
+    const payload = action.payload ?? {}
+    const request: Record<string, unknown> = { sessionID: state.sessionId, id: action.id }
+    if (action.kind === "comment" || action.kind === "close" || action.kind === "reopen") {
+      const body = await Dialog.PromptAsync({
+        title:
+          action.kind === "comment"
+            ? "编辑评论内容"
+            : action.kind === "close"
+              ? "编辑关闭说明（可留空）"
+              : "编辑重开说明（可留空）",
+        body: `${action.repo}#${action.number}${action.title ? ` · ${action.title}` : ""}`,
+        initial: payload.body ?? "",
+        placeholder: action.kind === "comment" ? "评论正文" : "作为评论一并发表，可留空",
+        confirmLabel: action.kind === "close" ? "下一步" : "保存修改",
+        cancelLabel: "取消",
+      })
+      if (body === null || body === undefined) return
+      if (action.kind === "comment" && !body.trim()) {
+        state.notice = { tone: "danger", text: "评论内容不能为空" }
+        bump(state)
+        return
+      }
+      request.body = body
+      if (action.kind === "close") {
+        const reason = await Dialog.SelectAsync({
+          title: "选择关闭原因",
+          value: payload.reason ?? "completed",
+          options: [
+            { value: "completed", label: "已完成（completed）" },
+            { value: "not_planned", label: "不计划处理（not_planned）" },
+            { value: "duplicate", label: "重复（duplicate）" },
+          ],
+        })
+        if (!reason) return
+        request.reason = reason
+        if (reason === "duplicate") {
+          const duplicate = await Dialog.PromptAsync({
+            title: "重复的 Issue 编号",
+            body: "填写被重复的原 Issue 编号",
+            initial: payload.duplicateOf ? String(payload.duplicateOf) : "",
+            placeholder: "例如 42",
+            confirmLabel: "保存修改",
+            cancelLabel: "取消",
+          })
+          if (duplicate === null || duplicate === undefined) return
+          const parsed = Number.parseInt(duplicate.trim(), 10)
+          if (!Number.isFinite(parsed) || parsed <= 0) {
+            state.notice = { tone: "danger", text: "请输入有效的 Issue 编号" }
+            bump(state)
+            return
+          }
+          request.duplicateOf = parsed
+        } else {
+          // 非重复原因时清掉旧的目标编号，避免后端残留 duplicateOf。
+          request.duplicateOf = null
+        }
+      }
+    } else if (action.kind === "label" || action.kind === "assign") {
+      const target = action.kind === "label" ? "标签" : "指派人"
+      const add = await Dialog.PromptAsync({
+        title: `编辑要添加的${target}`,
+        body: `${action.repo}#${action.number} · 多个用逗号分隔，留空表示不添加`,
+        initial: (payload.add ?? []).join(", "),
+        confirmLabel: "下一步",
+        cancelLabel: "取消",
+      })
+      if (add === null || add === undefined) return
+      const remove = await Dialog.PromptAsync({
+        title: `编辑要移除的${target}`,
+        body: "多个用逗号分隔，留空表示不移除",
+        initial: (payload.remove ?? []).join(", "),
+        confirmLabel: "保存修改",
+        cancelLabel: "取消",
+      })
+      if (remove === null || remove === undefined) return
+      request.add = splitList(add)
+      request.remove = splitList(remove)
+    } else {
+      state.notice = { tone: "danger", text: "该类型的 Agent 操作暂不支持编辑，可跳过或批准" }
+      bump(state)
+      return
+    }
+    const ok = await runTask(
+      state,
+      "agentEdit",
+      "编辑 Agent 操作",
+      () => call<AgentAction>(state, "agentEdit", request),
+      "已保存修改，仍需批准",
+    )
+    if (ok) await loadAgentQueue(state)
+  }
+
+  async function agentUndoAction(state: State, id: string) {
+    const ok = await runTask(
+      state,
+      "agentUndo",
+      "撤销操作",
+      () => call<unknown>(state, "agentUndo", { sessionID: state.sessionId, id }),
+      "已撤销该操作",
+    )
+    if (ok) await loadAgentQueue(state)
+  }
+
+  async function agentRetryAction(state: State, id: string) {
+    const ok = await runTask(
+      state,
+      "agentRetry",
+      "重试操作",
+      () => call<unknown>(state, "agentRetry", { sessionID: state.sessionId, ids: [id] }),
+      "已请求重试",
+    )
+    if (ok) await loadAgentQueue(state)
+  }
+
+  function searchFor(state: State, scope: "pulls" | "issues"): SearchState | undefined {
+    return scope === "pulls" ? state.pullSearch : state.issueSearch
+  }
+
+  async function runSearch(state: State, scope: "pulls" | "issues", query: string, cursor: string | null, append = false) {
+    const existing = searchFor(state, scope)
+    if (existing?.loading) return
+    const repo = githubRepo(state)
+    if (!repo) {
+      state.notice = { tone: "danger", text: "未检测到 GitHub 远程仓库，无法搜索" }
+      bump(state)
+      return
+    }
+    const kind = scope === "pulls" ? "pr" : "issue"
+    const search: SearchState = append && existing ? existing : { query, items: [], total: 0, cursor: null, loading: true }
+    search.loading = true
+    search.error = undefined
+    if (scope === "pulls") state.pullSearch = search
+    else state.issueSearch = search
+    bump(state)
+    try {
+      const page = await call<SearchPage>(state, "search", { repo, kind, query, cursor })
+      if (searchFor(state, scope) !== search) return
+      search.items = append ? [...search.items, ...(page?.items ?? [])] : (page?.items ?? [])
+      search.total = page?.total ?? search.items.length
+      search.cursor = page?.cursor ?? null
+    } catch (error) {
+      search.error = errorMessage(error)
+    } finally {
+      search.loading = false
+      if (searchFor(state, scope) === search) bump(state)
+    }
+  }
+
+  function clearSearch(state: State, scope: "pulls" | "issues") {
+    if (scope === "pulls") state.pullSearch = undefined
+    else state.issueSearch = undefined
+    bump(state)
+  }
+
+  async function promptSearch(state: State, scope: "pulls" | "issues") {
+    const current = searchFor(state, scope)
+    const query = await Dialog.PromptAsync({
+      title: scope === "pulls" ? "搜索 Pull Requests" : "搜索 Issues",
+      body: "GitHub 搜索语法，不需要 repo: 和 is:pr/is:issue 限定",
+      initial: current?.query ?? "",
+      placeholder: "例如 is:open author:@me label:bug",
+      confirmLabel: "搜索",
+      cancelLabel: "取消",
+    })
+    if (query === null || query === undefined) return
+    const trimmed = query.trim()
+    if (!trimmed) {
+      clearSearch(state, scope)
+      return
+    }
+    await runSearch(state, scope, trimmed, null, false)
+  }
+
+  async function cherryPickHash(state: State, hash: string) {
+    const short = hash.slice(0, 7)
+    await runOperation(
+      state,
+      "cherryPick",
+      `拣选提交 ${short}`,
+      (cwd) => call<unknown>(state, "cherryPick", { cwd, hash }),
+      `已拣选提交 ${short}`,
+    )
+  }
+
+  async function revertHash(state: State, hash: string) {
+    const short = hash.slice(0, 7)
+    const ok = await Dialog.ConfirmAsync({
+      title: `回滚提交 ${short}？`,
+      body: "将创建一个反向提交来撤销该提交的修改；如遇冲突可在顶部操作条选择继续或中止。",
+      confirmLabel: "回滚提交",
+      cancelLabel: "取消",
+    })
+    if (!ok) return
+    await runOperation(
+      state,
+      "revert",
+      `回滚提交 ${short}`,
+      (cwd) => call<unknown>(state, "revert", { cwd, hash }),
+      `已回滚提交 ${short}`,
+    )
+  }
+
+  async function undoLastCommitAction(state: State) {
+    if (state.action || state.refreshing) return
+    const ok = await Dialog.ConfirmAsync({
+      title: "撤销上次提交？",
+      body: "将执行 git reset --soft HEAD~1，提交内容保留在暂存区；已推送到远端的提交或合并提交会被后端拒绝。",
+      confirmLabel: "撤销提交",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!ok) return
+    const done = await runOperation(
+      state,
+      "undoCommit",
+      "撤销上次提交",
+      (cwd) => call<unknown>(state, "undoCommit", { cwd }),
+      "已撤销上次提交（变更保留在暂存区）",
+    )
+    if (done) {
+      state.expandedHash = undefined
+      state.details = {}
+      bump(state)
+    }
+  }
+
+  function copyCommitHash(state: State, hash: string) {
+    System.CopyText(hash)
+    state.notice = { tone: "success", text: `已复制完整 hash：${hash}` }
+    bump(state)
+  }
+
+  function openCommitOnGithub(state: State, hash: string) {
+    const remote = state.overview?.remote
+    if (!remote) {
+      state.notice = { tone: "danger", text: "未配置 GitHub 远程仓库" }
+      bump(state)
+      return
+    }
+    System.OpenExternal(`${remote.web}/commit/${hash}`)
+  }
+
+  async function loadStashes(state: State) {
+    if (state.stashesLoading) return
+    state.stashesLoading = true
+    state.stashesError = undefined
+    bump(state)
+    try {
+      const list = await call<Stash[]>(state, "stashList", { cwd: state.cwd || state.directory })
+      state.stashes = list ?? []
+    } catch (error) {
+      state.stashesError = errorMessage(error)
+    } finally {
+      state.stashesLoading = false
+      bump(state)
+    }
+  }
+
+  async function popStashAction(state: State, selector: string) {
+    if (state.action || state.refreshing) return
+    const ok = await runOperation(
+      state,
+      "stashPop",
+      `恢复 ${selector}`,
+      (cwd) => call<unknown>(state, "stashPop", { cwd, selector }),
+      `已恢复 ${selector}`,
+    )
+    if (ok) await loadStashes(state)
+  }
+
+  async function dropStashAction(state: State, stash: Stash) {
+    if (state.action || state.refreshing) return
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `删除 ${stash.selector}？`,
+      body: `内容：${stash.message || "(无说明)"}\n删除后该 stash 将永久丢失且无法恢复。`,
+      confirmLabel: "删除 stash",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      "stashDrop",
+      `删除 ${stash.selector}`,
+      (cwd) => call<unknown>(state, "stashDrop", { cwd, selector: stash.selector }),
+      `已删除 ${stash.selector}`,
+    )
+    if (ok) await loadStashes(state)
+  }
+
+  async function loadWorktrees(state: State) {
+    if (state.worktreesLoading) return
+    state.worktreesLoading = true
+    state.worktreesError = undefined
+    bump(state)
+    try {
+      const list = await call<Worktree[]>(state, "worktrees", { cwd: state.cwd || state.directory })
+      state.worktrees = list ?? []
+    } catch (error) {
+      state.worktreesError = errorMessage(error)
+    } finally {
+      state.worktreesLoading = false
+      bump(state)
+    }
+  }
+
+  async function addWorktreeAction(state: State) {
+    if (state.action || state.refreshing) return
+    const target = await Dialog.PromptAsync({
+      title: "新建工作树",
+      body: "输入新工作树的文件夹路径（建议绝对路径；目录不存在或为空）",
+      placeholder: "例如 D:\\worktrees\\feature-x",
+      confirmLabel: "下一步",
+      cancelLabel: "取消",
+    })
+    if (target === null || target === undefined) return
+    const folder = target.trim()
+    if (!folder) {
+      state.notice = { tone: "danger", text: "请输入文件夹路径" }
+      bump(state)
+      return
+    }
+    const mode = await Dialog.SelectAsync({
+      title: "选择检出方式",
+      body: folder,
+      value: "create",
+      options: [
+        { value: "create", label: "新建分支", description: "创建新分支并在新工作树中检出" },
+        { value: "existing", label: "使用现有本地分支", description: "该分支当前不能已在其他工作树检出" },
+        { value: "detach", label: "分离 HEAD（detached）", description: "仅临时检出当前提交，不绑定分支" },
+      ],
+    })
+    if (mode === null || mode === undefined) return
+    const create = mode === "create"
+    let branch: string | null = null
+    if (mode === "create" || mode === "existing") {
+      const name = await Dialog.PromptAsync({
+        title: create ? "新分支名称" : "要检出的本地分支名",
+        body: folder,
+        placeholder: create ? "例如 feature/login" : "例如 feature/login",
+        confirmLabel: create ? "新建工作树" : "检出工作树",
+        cancelLabel: "取消",
+      })
+      if (name === null || name === undefined) return
+      branch = name.trim()
+      if (!branch) {
+        state.notice = { tone: "danger", text: "请输入分支名称" }
+        bump(state)
+        return
+      }
+    }
+    const confirmed = await Dialog.ConfirmAsync({
+      title: "新建工作树？",
+      body: `路径：${folder}\n${branch ? `${create ? "新建分支" : "检出分支"}：${branch}` : "方式：分离 HEAD（detached）"}`,
+      confirmLabel: "新建工作树",
+      cancelLabel: "取消",
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      "worktreeAdd",
+      "新建工作树",
+      (cwd) => call<unknown>(state, "worktreeAdd", { cwd, path: folder, branch, create }),
+      "已新建工作树",
+    )
+    if (ok) await loadWorktrees(state)
+  }
+
+  async function removeWorktreeAction(state: State, worktree: Worktree, force: boolean) {
+    if (state.action || state.refreshing || worktree.current) return
+    const label = worktree.branch ? `分支 ${worktree.branch}` : "detached HEAD"
+    const confirmed = await Dialog.ConfirmAsync({
+      title: `${force ? "强制移除" : "移除"}工作树（${label}）？`,
+      body: force
+        ? `路径：${worktree.path}\n将连同其中未提交的修改一起强制删除该工作树目录（不会删除分支）。此操作无法撤销。`
+        : `路径：${worktree.path}\n只移除该工作树目录，不会删除分支；若其中还有未提交修改，git 会拒绝并提示。`,
+      confirmLabel: force ? "强制移除" : "移除工作树",
+      cancelLabel: "取消",
+      destructive: true,
+    })
+    if (!confirmed) return
+    const ok = await runOperation(
+      state,
+      force ? "worktreeRemoveForce" : "worktreeRemove",
+      `${force ? "强制移除" : "移除"}工作树`,
+      (cwd) => call<unknown>(state, "worktreeRemove", { cwd, path: worktree.path, force }),
+      force ? "已强制移除工作树" : "已移除工作树",
+    )
+    if (ok) await loadWorktrees(state)
   }
 
   async function pollState(state: State) {
@@ -1076,7 +2247,12 @@ export default plugin.defineWindow((ctx) => {
     if (state.started) return
     state.started = true
     state.loading = true
-    task.spawn(() => refresh(state, true))
+    task.spawn(async () => {
+      await refresh(state, true)
+      if (!state.overview) return
+      if (state.tab === "changes") void loadStashes(state)
+      if (state.tab === "branches") void loadWorktrees(state)
+    })
   }
 
   function buildHeader(view: View, state: State): UiNode {
@@ -1195,7 +2371,9 @@ export default plugin.defineWindow((ctx) => {
             ? String(state.pulls?.items.length)
             : tab.id === "issues" && (state.issues?.items?.length ?? 0) > 0
               ? String(state.issues?.items.length)
-              : undefined,
+              : tab.id === "agent" && (state.agentQueue?.actions.filter((action) => action.status === "proposed").length ?? 0) > 0
+                ? String(state.agentQueue?.actions.filter((action) => action.status === "proposed").length)
+                : undefined,
     }))
     return ui.box({ w: "full", px: 8, py: 4, fill: "bg-base" }, [
       ui.tabs({
@@ -1211,8 +2389,11 @@ export default plugin.defineWindow((ctx) => {
           state.tab = next
           state.detail = undefined
           bump(state)
+          if (next === "changes" && !state.stashesLoading) void loadStashes(state)
+          if (next === "branches" && !state.worktreesLoading) void loadWorktrees(state)
           if (next === "pulls" && !state.pulls && !state.pullsLoading) void loadPulls(state)
           if (next === "issues" && !state.issues && !state.issuesLoading) void loadIssues(state)
+          if (next === "agent" && !state.agentQueue && !state.agentLoading) void loadAgentQueue(state)
         }),
       }),
     ])
@@ -1317,6 +2498,180 @@ export default plugin.defineWindow((ctx) => {
           }),
         }),
       ],
+    )
+  }
+
+  function buildStashSection(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const stashes = state.stashes ?? []
+    const children: UiNode[] = [
+      ui.row({ key: "stash-header", w: "full", px: 8, py: 4, gap: 6, align: "center" }, [
+        ui.icon("archive", { size: 13, color: "text-weak" }),
+        ui.text("Stash 列表", { size: 11, weight: "semibold", color: "text-weak" }),
+        ...(state.stashes ? [ui.badge({ key: "stash-count", text: String(stashes.length), variant: "subtle", mono: true }) as UiNode] : []),
+        ...(state.stashesLoading ? [ui.loader({ key: "stash-loader", size: 12 }) as UiNode] : []),
+        ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "stash-refresh",
+          text: "刷新",
+          icon: "refresh",
+          size: "small",
+          variant: "ghost",
+          disabled: state.stashesLoading || busy,
+          onPress: view.Handler(() => {
+            void loadStashes(state)
+          }),
+        }),
+      ]),
+    ]
+    if (state.stashesError) {
+      children.push(
+        ui.box({ key: "stash-error", w: "full", px: 8 }, [
+          buildGithubErrorRow(view, `读取 stash 失败：${state.stashesError}`, () => {
+            void loadStashes(state)
+          }),
+        ]),
+      )
+    }
+    if (!state.stashes && state.stashesLoading) {
+      children.push(ui.text("读取 stash…", { key: "stash-loading", size: 11, color: "text-weak" }))
+    } else if (state.stashes && stashes.length === 0) {
+      children.push(ui.text("没有 stash", { key: "stash-empty", size: 11, color: "text-weaker" }))
+    }
+    for (const stash of stashes.slice(0, 6)) {
+      children.push(
+        ui.row({ key: `stash:${stash.selector}`, w: "full", px: 8, py: 4, gap: 6, align: "center", radius: 6, hover: "surface-hover" }, [
+          ui.badge({ text: stash.selector, variant: "neutral", mono: true }),
+          ui.text(stash.message || "(无说明)", { size: 11, color: "text-base", grow: 1, shrink: true, truncate: true, wrap: false }),
+          ui.text(relativeIso(stash.date), { size: 10, color: "text-weaker" }),
+          ui.button({
+            key: `stash-pop:${stash.selector}`,
+            text: "恢复",
+            icon: "expand",
+            size: "small",
+            variant: "ghost",
+            help: "git stash pop 该 stash（冲突时请在顶部操作条处理）",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void popStashAction(state, stash.selector)
+            }),
+          }),
+          ui.button({
+            key: `stash-drop:${stash.selector}`,
+            text: "删除",
+            icon: "trash",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void dropStashAction(state, stash)
+            }),
+          }),
+        ]),
+      )
+    }
+    if (stashes.length > 6) {
+      children.push(ui.text(`… 其余 ${stashes.length - 6} 个 stash`, { key: "stash-more", size: 10, color: "text-weaker" }))
+    }
+    return ui.col(
+      { key: "stash-section", w: "full", gap: 2, px: 4, pt: 6, pb: 6, fill: "bg-base", border: "border-weak", borderWidth: 1, radius: 6 },
+      children,
+    )
+  }
+
+  function buildWorktreeSection(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const list = state.worktrees ?? []
+    const children: UiNode[] = [
+      ui.row({ key: "wt-header", w: "full", px: 8, py: 4, gap: 6, align: "center" }, [
+        ui.icon("folder", { size: 13, color: "text-weak" }),
+        ui.text("工作树（worktree）", { size: 11, weight: "semibold", color: "text-weak" }),
+        ...(state.worktrees ? [ui.badge({ key: "wt-count", text: String(list.length), variant: "subtle", mono: true }) as UiNode] : []),
+        ...(state.worktreesLoading ? [ui.loader({ key: "wt-loader", size: 12 }) as UiNode] : []),
+        ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "wt-add",
+          text: "新建",
+          icon: "plus",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: view.Handler(() => {
+            void addWorktreeAction(state)
+          }),
+        }),
+        ui.button({
+          key: "wt-refresh",
+          text: "刷新",
+          icon: "refresh",
+          size: "small",
+          variant: "ghost",
+          disabled: state.worktreesLoading || busy,
+          onPress: view.Handler(() => {
+            void loadWorktrees(state)
+          }),
+        }),
+      ]),
+    ]
+    if (state.worktreesError) {
+      children.push(
+        ui.box({ key: "wt-error", w: "full", px: 8 }, [
+          buildGithubErrorRow(view, `读取工作树失败：${state.worktreesError}`, () => {
+            void loadWorktrees(state)
+          }),
+        ]),
+      )
+    }
+    if (!state.worktrees && state.worktreesLoading) {
+      children.push(ui.text("读取工作树…", { key: "wt-loading", size: 11, color: "text-weak" }))
+    }
+    for (const worktree of list.slice(0, 8)) {
+      const label = worktree.branch ?? (worktree.detached ? "detached HEAD" : worktree.bare ? "bare" : "未知")
+      children.push(
+        ui.col({ key: `wt:${worktree.path}`, w: "full", px: 8, py: 4, gap: 2 }, [
+          ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+            ui.badge({ text: label, variant: worktree.current ? "accent" : "neutral", mono: true }),
+            ...(worktree.current ? [ui.badge({ key: "wt-current", text: "当前", variant: "success" }) as UiNode] : []),
+            ...(worktree.locked ? [ui.badge({ key: "wt-locked", text: "locked", variant: "warning" }) as UiNode] : []),
+            ...(worktree.prunable ? [ui.badge({ key: "wt-prunable", text: "目录不存在", variant: "danger" }) as UiNode] : []),
+            ui.spacer({ grow: 1 }),
+            ...(!worktree.current
+              ? [
+                  ui.button({
+                    key: `wt-remove:${worktree.path}`,
+                    text: "移除",
+                    icon: "close",
+                    size: "small",
+                    variant: "ghost",
+                    disabled: busy,
+                    onPress: view.Handler(() => {
+                      void removeWorktreeAction(state, worktree, false)
+                    }),
+                  }) as UiNode,
+                  ui.button({
+                    key: `wt-force:${worktree.path}`,
+                    text: "强制移除",
+                    icon: "trash",
+                    size: "small",
+                    variant: "ghost",
+                    disabled: busy,
+                    onPress: view.Handler(() => {
+                      void removeWorktreeAction(state, worktree, true)
+                    }),
+                  }) as UiNode,
+                ]
+              : []),
+          ]),
+          ui.text(worktree.path, { size: 10, mono: true, color: "text-weak", truncate: true, wrap: false, selectable: true }),
+        ]),
+      )
+    }
+    if (list.length > 8) {
+      children.push(ui.text(`… 其余 ${list.length - 8} 个工作树`, { key: "wt-more", size: 10, color: "text-weaker" }))
+    }
+    return ui.col(
+      { key: "worktree-section", w: "full", gap: 2, px: 4, pt: 6, pb: 6, fill: "bg-base", border: "border-weak", borderWidth: 1, radius: 6 },
+      children,
     )
   }
 
@@ -1638,9 +2993,11 @@ export default plugin.defineWindow((ctx) => {
       ]),
     ])
 
+    const stashSection = ui.box({ key: "stash-wrap", w: "full", px: 8, pb: 6 }, [buildStashSection(view, state)])
     if (entries.length === 0) {
       return ui.col({ w: "full", grow: 1, gap: 0 }, [
         commitBox,
+        stashSection,
         messageBox(
           "circle-check",
           overview.head ? "工作区干净，没有待处理的变更；可在上方填写新说明并修改上次提交" : "工作区干净，没有待处理的变更",
@@ -1650,6 +3007,7 @@ export default plugin.defineWindow((ctx) => {
 
     return ui.col({ w: "full", grow: 1, gap: 0 }, [
       commitBox,
+      stashSection,
       ui.col({ key: "changes-list", w: "full", grow: 1, scrollY: true, px: 8, pt: 4, pb: 10, gap: 2 }, nodes),
     ])
   }
@@ -1727,7 +3085,55 @@ export default plugin.defineWindow((ctx) => {
         }),
       )
     }
-    return ui.box(
+    children.push(ui.divider({ key: "actions-divider", w: "full" }))
+    const busy = !!state.action || state.refreshing
+    children.push(
+      ui.row({ key: "commit-actions", w: "full", gap: 4, align: "center", wrap: true }, [
+        ui.button({
+          key: `commit-copy:${commit.hash}`,
+          text: "复制 hash",
+          icon: "copy",
+          size: "small",
+          variant: "ghost",
+          onPress: () => copyCommitHash(state, commit.hash),
+        }),
+        ui.button({
+          key: `commit-open:${commit.hash}`,
+          text: "GitHub",
+          icon: "square-arrow-top-right",
+          size: "small",
+          variant: "ghost",
+          disabled: !state.overview?.remote,
+          onPress: () => openCommitOnGithub(state, commit.hash),
+        }),
+        ui.button({
+          key: `commit-cherry:${commit.hash}`,
+          text: "拣选",
+          icon: "fork",
+          size: "small",
+          variant: "ghost",
+          help: "git cherry-pick 该提交到当前分支",
+          disabled: busy,
+          onPress: () => {
+            void cherryPickHash(state, commit.hash)
+          },
+        }),
+        ui.button({
+          key: `commit-revert:${commit.hash}`,
+          text: "回滚",
+          icon: "outline-undo",
+          size: "small",
+          variant: "ghost",
+          help: "创建一个反向提交来撤销该提交",
+          disabled: busy,
+          onPress: () => {
+            void revertHash(state, commit.hash)
+          },
+        }),
+      ]),
+    )
+    // 使用纵向布局：ui.box 的子节点会互相叠放，提交详情需要按行依次排列。
+    return ui.col(
       {
         key: `details:${commit.hash}`,
         w: "full",
@@ -1822,6 +3228,18 @@ export default plugin.defineWindow((ctx) => {
           }),
         }),
         ui.text(`最多显示 ${COMMIT_LIMIT} 条`, { size: 11, color: "text-weaker", grow: 1, truncate: true }),
+        ui.button({
+          key: "history-undo-last",
+          text: "撤销上次提交",
+          icon: "outline-undo",
+          size: "small",
+          variant: "ghost",
+          disabled: !!state.action || state.refreshing || !state.overview?.head,
+          loading: state.action === "undoCommit",
+          onPress: view.Handler(() => {
+            void undoLastCommitAction(state)
+          }),
+        }),
       ]),
     ]
     if (state.commits.length === 0) {
@@ -2007,6 +3425,7 @@ export default plugin.defineWindow((ctx) => {
           return buildBranchRow(state, row.branch!, row.key)
         },
       }),
+      ui.box({ key: "worktree-wrap", w: "full", px: 8, pb: 8 }, [buildWorktreeSection(view, state)]),
     ])
   }
 
@@ -2123,6 +3542,7 @@ export default plugin.defineWindow((ctx) => {
 
   function buildGithubDetail(view: View, state: State, detail: GithubDetail): UiNode {
     const item = detail.item
+    const busy = !!state.action || state.refreshing
     const toolbar = ui.row(
       { key: "gh-detail-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 6, align: "center" },
       [
@@ -2156,6 +3576,18 @@ export default plugin.defineWindow((ctx) => {
           disabled: !item?.url,
           onPress: view.Handler(() => {
             if (item?.url) System.OpenExternal(item.url)
+          }),
+        }),
+        ui.iconButton({
+          key: "gh-detail-more",
+          icon: "outline-dots",
+          label: "编辑 Issue / PR",
+          help: "编辑标题、正文、标签、指派人或里程碑",
+          size: "small",
+          variant: "ghost",
+          disabled: busy || !item,
+          onPress: view.Handler(() => {
+            void editItemAction(state, detail)
           }),
         }),
         ui.iconButton({
@@ -2215,6 +3647,73 @@ export default plugin.defineWindow((ctx) => {
         ]),
       )
     }
+    const itemActions: UiNode[] = []
+    if (item.kind === "pr" && item.state === "OPEN") {
+      itemActions.push(
+        ui.button({
+          key: "gh-toggle-draft",
+          text: item.draft ? "转为就绪" : "转为草稿",
+          icon: item.draft ? "eye" : "edit",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          loading: state.action === "setDraft",
+          onPress: view.Handler(() => {
+            void toggleDraftAction(state)
+          }),
+        }),
+      )
+      itemActions.push(
+        ui.button({
+          key: "gh-checkout-pr",
+          text: "检出 PR",
+          icon: "download",
+          size: "small",
+          variant: "ghost",
+          help: "在本地检出并切换到该 PR 的分支",
+          disabled: busy,
+          loading: state.action === "checkoutPr",
+          onPress: view.Handler(() => {
+            void checkoutPrAction(state)
+          }),
+        }),
+      )
+    }
+    if (item.state !== "MERGED") {
+      itemActions.push(
+        ui.button({
+          key: "gh-toggle-state",
+          text: item.state === "OPEN" ? (item.kind === "pr" ? "关闭 PR" : "关闭 Issue") : "重新打开",
+          icon: item.state === "OPEN" ? "close" : "reset",
+          size: "small",
+          variant: item.state === "OPEN" ? "ghost" : "neutral",
+          disabled: busy,
+          loading: state.action === "closeItem" || state.action === "reopenItem",
+          onPress: view.Handler(() => {
+            void closeOrReopenItem(state)
+          }),
+        }),
+      )
+    }
+    if (itemActions.length > 0) {
+      sections.push(ui.row({ key: "item-actions", w: "full", gap: 6, align: "center", wrap: true }, itemActions))
+    }
+
+    sections.push(
+      ui.box(
+        { key: "body", w: "full", px: 10, py: 8, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+        [ui.text(item.body?.trim() ? item.body : "(没有描述)", { size: 12, color: "text-base", wrap: true, selectable: true })],
+      ),
+    )
+    if (item.links && item.links.length > 0) {
+      sections.push(
+        ui.row({ key: "links", w: "full", gap: 5, align: "center", wrap: true }, [
+          ui.text("关联：", { size: 11, color: "text-weak" }),
+          ...item.links.map((link) => ui.badge({ key: `${link.repo}#${link.number}`, text: `${link.repo}#${link.number}`, variant: "subtle" })),
+        ]),
+      )
+    }
+
     if (item.pr) {
       const pr = item.pr
       const checks = pr.checks.slice(0, 15).map((check) =>
@@ -2245,20 +3744,561 @@ export default plugin.defineWindow((ctx) => {
         ),
       )
     }
-    if (item.links && item.links.length > 0) {
+    if (item.kind === "pr" && item.state === "OPEN") {
+      const mergeMethod = detail.mergeMethod ?? "merge"
       sections.push(
-        ui.row({ key: "links", w: "full", gap: 5, align: "center", wrap: true }, [
-          ui.text("关联：", { size: 11, color: "text-weak" }),
-          ...item.links.map((link) => ui.badge({ key: `${link.repo}#${link.number}`, text: `${link.repo}#${link.number}`, variant: "subtle" })),
+        ui.row({ key: "pr-merge", w: "full", gap: 6, align: "center", wrap: true }, [
+          ui.text("合并方式", { size: 11, color: "text-weak" }),
+          ui.segmented({
+            key: "merge-method",
+            items: [
+              { id: "merge", label: "Merge" },
+              { id: "squash", label: "Squash" },
+              { id: "rebase", label: "Rebase" },
+            ],
+            value: mergeMethod,
+            showLabels: true,
+            onChange: view.Handler((event) => {
+              const next = event.value as MergeMethod | undefined
+              if (!next || next === mergeMethod) return
+              detail.mergeMethod = next
+              bump(state)
+            }),
+          }),
+          ui.checkbox({
+            key: "merge-delete-branch",
+            text: "合并后删除分支",
+            checked: !!detail.deleteBranch,
+            onChange: view.Handler((event) => {
+              detail.deleteBranch = event.checked === true
+              bump(state)
+            }),
+          }),
+          ui.button({
+            key: "merge-pr",
+            text: "合并 PR",
+            icon: "check",
+            size: "small",
+            variant: "contrast",
+            disabled: busy,
+            loading: state.action === "mergePr",
+            onPress: view.Handler(() => {
+              void mergePullRequestAction(state)
+            }),
+          }),
         ]),
       )
     }
-    sections.push(
-      ui.box(
-        { key: "body", w: "full", px: 10, py: 8, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
-        [ui.text(item.body?.trim() ? item.body : "(没有描述)", { size: 12, color: "text-base", wrap: true, selectable: true })],
-      ),
-    )
+    if (item.kind === "pr") {
+      const files = detail.files ?? []
+      sections.push(
+        ui.row({ key: "pr-files-title", w: "full", gap: 6, align: "center" }, [
+          ui.text(`变更文件（${files.length || item.pr?.files || 0}）`, {
+            size: 12,
+            weight: "semibold",
+            color: "text-weak",
+          }),
+          ...(detail.filesLoading ? [ui.loader({ key: "files-loader", size: 12 }) as UiNode] : []),
+          ui.spacer({ grow: 1 }),
+          ui.button({
+            key: "pr-files-refresh",
+            text: "刷新",
+            icon: "refresh",
+            size: "small",
+            variant: "ghost",
+            disabled: detail.filesLoading === true || busy,
+            onPress: view.Handler(() => {
+              void loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+            }),
+          }),
+        ]),
+      )
+      if (detail.filesError) {
+        sections.push(
+          ui.box({ key: "pr-files-error", w: "full" }, [
+            buildGithubErrorRow(view, `读取 PR 文件失败：${detail.filesError}`, () => {
+              void loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+            }),
+          ]),
+        )
+      }
+      for (const file of files) {
+        const selected = detail.selectedFile === file.path
+        const variant =
+          file.status === "added"
+            ? "success"
+            : file.status === "removed"
+              ? "danger"
+              : file.status === "renamed"
+                ? "accent"
+                : "neutral"
+        sections.push(
+          ui.col({ key: `prfile:${file.path}`, w: "full", gap: 2 }, [
+            ui.row(
+              {
+                key: `prfile-row:${file.path}`,
+                w: "full",
+                px: 8,
+                py: 5,
+                gap: 6,
+                align: "center",
+                radius: 6,
+                fill: selected ? "surface-selected" : undefined,
+                hover: "surface-hover",
+                onPress: () => {
+                  detail.selectedFile = selected ? undefined : file.path
+                  bump(state)
+                },
+              },
+              [
+                ui.badge({ text: file.status, variant }),
+                ui.text(file.previous ? `${file.previous} → ${file.path}` : file.path, {
+                  size: 11,
+                  mono: true,
+                  grow: 1,
+                  shrink: true,
+                  truncate: true,
+                  wrap: false,
+                }),
+                ui.text(`+${file.additions} -${file.deletions}`, {
+                  size: 10,
+                  mono: true,
+                  color: "text-weaker",
+                }),
+              ],
+            ),
+            ...(selected
+              ? [
+                  ui.box(
+                    {
+                      key: `prfile-patch:${file.path}`,
+                      w: "full",
+                      ml: 16,
+                      px: 10,
+                      py: 8,
+                      fill: "bg-weak",
+                      border: "border-weak",
+                      borderWidth: 1,
+                      radius: 6,
+                    },
+                    [
+                      ui.text(file.patch ? clipDiff(file.patch) : "(没有可显示的补丁)", {
+                        size: 10,
+                        mono: true,
+                        color: "text-base",
+                        wrap: true,
+                        selectable: true,
+                      }),
+                    ],
+                  ) as UiNode,
+                ]
+              : []),
+          ]),
+        )
+      }
+      if (files.length === 0 && !detail.filesLoading && !detail.filesError) {
+        sections.push(ui.text("没有变更文件", { key: "pr-files-empty", size: 11, color: "text-weaker" }))
+      }
+    }
+    if (item.kind === "pr") {
+      const reviews = detail.reviews
+      sections.push(
+        ui.row({ key: "pr-reviews-title", w: "full", gap: 6, align: "center" }, [
+          ui.text(
+            `审查与讨论${reviews ? `（${reviews.reviews.length} 条审查 / ${reviews.threads.length} 个讨论）` : ""}`,
+            { size: 12, weight: "semibold", color: "text-weak" },
+          ),
+          ...(detail.reviewsLoading ? [ui.loader({ key: "reviews-loader", size: 12 }) as UiNode] : []),
+        ]),
+      )
+      if (detail.reviewsError) {
+        sections.push(
+          ui.box({ key: "pr-reviews-error", w: "full" }, [
+            buildGithubErrorRow(view, `读取审查失败：${detail.reviewsError}`, () => {
+              void loadGithubDetail(state, "pr", detail.repo, detail.number, true)
+            }),
+          ]),
+        )
+      }
+      if (reviews) {
+        for (let index = 0; index < reviews.reviews.length; index++) {
+          const review = reviews.reviews[index]!
+          const variant =
+            review.state === "APPROVED" ? "success" : review.state === "CHANGES_REQUESTED" ? "danger" : "neutral"
+          sections.push(
+            ui.col({ key: `review:${review.id || index}`, w: "full", px: 10, py: 8, gap: 3, fill: "bg-weak", radius: 6 }, [
+              ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+                ui.badge({ text: review.state || "COMMENTED", variant }),
+                ui.text(
+                  `${review.author} · ${review.submitted ? relativeIso(review.submitted) : "未提交"}`,
+                  { size: 11, color: "text-weak", grow: 1, truncate: true, wrap: false },
+                ),
+              ]),
+              ...(review.body
+                ? [ui.text(review.body, { size: 12, color: "text-base", wrap: true, selectable: true }) as UiNode]
+                : []),
+            ]),
+          )
+        }
+        for (const thread of reviews.threads) {
+          const threadChildren: UiNode[] = [
+            ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+              ui.badge({ text: thread.resolved ? "已解决" : "未解决", variant: thread.resolved ? "success" : "warning" }),
+              ...(thread.outdated ? [ui.badge({ key: "outdated", text: "已过期", variant: "neutral" }) as UiNode] : []),
+              ui.text(`${thread.path}${thread.line ? `:${thread.line}` : ""}`, {
+                size: 11,
+                mono: true,
+                grow: 1,
+                shrink: true,
+                truncate: true,
+                wrap: false,
+              }),
+              ui.button({
+                key: `thread-reply:${thread.id}`,
+                text: "回复",
+                icon: "comment",
+                size: "small",
+                variant: "ghost",
+                disabled: busy,
+                onPress: view.Handler(() => {
+                  void replyThreadAction(state, thread.id)
+                }),
+              }),
+              ui.button({
+                key: `thread-resolve:${thread.id}`,
+                text: thread.resolved ? "重新打开" : "标记已解决",
+                icon: thread.resolved ? "reset" : "check",
+                size: "small",
+                variant: "ghost",
+                disabled: busy,
+                onPress: view.Handler(() => {
+                  void toggleThreadResolved(state, thread.id, !thread.resolved)
+                }),
+              }),
+            ]),
+          ]
+          for (const comment of thread.comments) {
+            threadChildren.push(
+              ui.col(
+                { key: `thread-comment:${comment.id}`, w: "full", gap: 2, px: 6, py: 4, fill: "bg-base", radius: 4 },
+                [
+                  ui.text(`${comment.author} · ${relativeIso(comment.created)}`, {
+                    size: 10,
+                    color: "text-weaker",
+                    truncate: true,
+                    wrap: false,
+                  }),
+                  ui.text(comment.body, { size: 12, color: "text-base", wrap: true, selectable: true }),
+                ],
+              ),
+            )
+          }
+          sections.push(
+            ui.col(
+              {
+                key: `thread:${thread.id}`,
+                w: "full",
+                px: 10,
+                py: 8,
+                gap: 4,
+                fill: "bg-weak",
+                border: "border-weak",
+                borderWidth: 1,
+                radius: 6,
+              },
+              threadChildren,
+            ),
+          )
+        }
+      }
+      const reviewEvent = detail.reviewEvent ?? "COMMENT"
+      sections.push(
+        ui.col(
+          { key: "review-form", w: "full", gap: 6, px: 10, py: 8, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+          [
+            ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+              ui.text("提交审查", { size: 12, weight: "semibold", color: "text-weak" }),
+              ui.segmented({
+                key: "review-event",
+                items: [
+                  { id: "COMMENT", label: "评论" },
+                  { id: "APPROVE", label: "通过" },
+                  { id: "REQUEST_CHANGES", label: "请求修改" },
+                ],
+                value: reviewEvent,
+                showLabels: true,
+                onChange: view.Handler((event) => {
+                  const next = event.value as ReviewEvent | undefined
+                  if (!next || next === reviewEvent) return
+                  detail.reviewEvent = next
+                  bump(state)
+                }),
+              }),
+            ]),
+            ui.field({
+              key: "review-body",
+              editor: reviewEditor,
+              w: "full",
+              minH: 48,
+              maxH: 120,
+              multiline: true,
+              placeholder: "审查意见（Approve 可留空）",
+              disabled: busy,
+            }),
+            ui.row({ w: "full", gap: 6, align: "center", justify: "end" }, [
+              ui.button({
+                key: "review-submit",
+                text: "提交审查",
+                icon: "check",
+                size: "small",
+                variant: "contrast",
+                disabled: busy,
+                loading: state.action === "review",
+                onPress: view.Handler(() => {
+                  void submitReviewAction(state)
+                }),
+              }),
+            ]),
+          ],
+        ),
+      )
+    }
+    if (item.kind === "pr") {
+      const runs = detail.ciRuns
+      sections.push(
+        ui.row({ key: "ci-title", w: "full", gap: 6, align: "center" }, [
+          ui.text(`CI / 工作流运行${runs ? `（${runs.length}）` : ""}`, {
+            size: 12,
+            weight: "semibold",
+            color: "text-weak",
+          }),
+          ...(detail.ciLoading ? [ui.loader({ key: "ci-loader", size: 12 }) as UiNode] : []),
+          ui.spacer({ grow: 1 }),
+          ui.button({
+            key: "ci-refresh",
+            text: runs ? "刷新" : "读取运行",
+            icon: "refresh",
+            size: "small",
+            variant: "ghost",
+            disabled: detail.ciLoading === true || busy,
+            onPress: view.Handler(() => {
+              void loadCiRuns(state, detail)
+            }),
+          }),
+        ]),
+      )
+      if (detail.ciError) {
+        sections.push(
+          ui.box({ key: "ci-error", w: "full" }, [
+            buildGithubErrorRow(view, `读取 CI 运行失败：${detail.ciError}`, () => {
+              void loadCiRuns(state, detail)
+            }),
+          ]),
+        )
+      }
+      if (runs && runs.length === 0) {
+        sections.push(ui.text("没有工作流运行", { key: "ci-empty", size: 11, color: "text-weaker" }))
+      }
+      for (const run of (runs ?? []).slice(0, 8)) {
+        const expanded = detail.activeRunId === run.id
+        const details = detail.runDetails?.[run.id]
+        const detailsLoading = detail.runDetailsLoading?.[run.id]
+        const detailsError = detail.runDetailsError?.[run.id]
+        const active = ["in_progress", "queued", "waiting", "requested"].includes(run.status)
+        const runChildren: UiNode[] = [
+          ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+            ui.badge({ text: ciRunLabel(run), variant: ciRunVariant(run) }),
+            ui.text(`#${run.id} ${run.title || run.workflow || "workflow"}`, {
+              size: 12,
+              weight: "medium",
+              grow: 1,
+              shrink: true,
+              truncate: true,
+              wrap: false,
+            }),
+            ui.text(relativeIso(run.created), { size: 10, color: "text-weaker" }),
+          ]),
+          ui.text(`${run.workflow ?? ""} · ${run.event ?? ""} · ${run.branch ?? ""} · ${run.sha?.slice(0, 7) ?? ""}`, {
+            size: 10,
+            color: "text-weaker",
+            mono: true,
+            truncate: true,
+            wrap: false,
+          }),
+          ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+            ui.button({
+              key: `ci-details:${run.id}`,
+              text: expanded ? "收起详情" : "查看任务",
+              icon: expanded ? "collapse" : "expand",
+              size: "small",
+              variant: "ghost",
+              disabled: !!detailsLoading,
+              onPress: view.Handler(() => {
+                void toggleCiRunDetails(state, detail, run.id)
+              }),
+            }),
+            ...(active
+              ? [
+                  ui.button({
+                    key: `ci-cancel:${run.id}`,
+                    text: "取消运行",
+                    icon: "close",
+                    size: "small",
+                    variant: "ghost",
+                    disabled: busy,
+                    loading: state.action === "cancelRun",
+                    onPress: view.Handler(() => {
+                      void cancelRunAction(state, detail, run.id)
+                    }),
+                  }) as UiNode,
+                ]
+              : []),
+            ui.button({
+              key: `ci-rerun-failed:${run.id}`,
+              text: "重跑失败",
+              icon: "refresh",
+              size: "small",
+              variant: "ghost",
+              disabled: busy,
+              onPress: view.Handler(() => {
+                void rerunAction(state, detail, run.id, true)
+              }),
+            }),
+            ui.button({
+              key: `ci-rerun-all:${run.id}`,
+              text: "重跑全部",
+              icon: "refresh",
+              size: "small",
+              variant: "ghost",
+              disabled: busy,
+              onPress: view.Handler(() => {
+                void rerunAction(state, detail, run.id, false)
+              }),
+            }),
+            ui.button({
+              key: `ci-open:${run.id}`,
+              text: "打开",
+              icon: "square-arrow-top-right",
+              size: "small",
+              variant: "ghost",
+              onPress: view.Handler(() => {
+                if (run.url) System.OpenExternal(run.url)
+              }),
+            }),
+          ]),
+        ]
+        if (expanded) {
+          if (detailsLoading) {
+            runChildren.push(
+              ui.row({ key: "ci-run-loading", w: "full", gap: 6, align: "center" }, [
+                ui.loader({ size: 12 }),
+                ui.text("读取任务…", { size: 11, color: "text-weak" }),
+              ]),
+            )
+          }
+          if (detailsError) {
+            runChildren.push(
+              buildGithubErrorRow(view, `读取运行详情失败：${detailsError}`, () => {
+                void toggleCiRunDetails(state, detail, run.id)
+              }),
+            )
+          }
+          for (const job of details?.jobs ?? []) {
+            const log = detail.logs?.[job.id]
+            const logLoading = detail.logLoading?.[job.id]
+            const logError = detail.logError?.[job.id]
+            const jobChildren: UiNode[] = [
+              ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+                ui.badge({ text: job.conclusion || job.status || "unknown", variant: ciJobVariant(job) }),
+                ui.text(job.name, {
+                  size: 11,
+                  weight: "medium",
+                  grow: 1,
+                  shrink: true,
+                  truncate: true,
+                  wrap: false,
+                }),
+                ui.button({
+                  key: `job-log:${job.id}`,
+                  text: "查看日志",
+                  icon: "code",
+                  size: "small",
+                  variant: "ghost",
+                  disabled: !!logLoading,
+                  loading: !!logLoading,
+                  onPress: view.Handler(() => {
+                    void loadJobLog(state, detail, job.id)
+                  }),
+                }),
+              ]),
+            ]
+            if (job.steps?.length) {
+              jobChildren.push(
+                ui.text(
+                  job.steps
+                    .map(
+                      (step) =>
+                        `${step.status === "completed" ? "✓" : step.status === "in_progress" ? "…" : "·"} ${step.number}. ${step.name}${step.conclusion ? ` (${step.conclusion})` : ""}`,
+                    )
+                    .join("\n"),
+                  { size: 10, color: "text-weaker", mono: true, wrap: true, selectable: true },
+                ),
+              )
+            }
+            if (logError) {
+              jobChildren.push(
+                ui.text(`读取日志失败：${logError}`, { size: 11, color: "status-danger", wrap: true }),
+              )
+            }
+            if (log !== undefined) {
+              jobChildren.push(
+                ui.box({ key: `job-log-text:${job.id}`, w: "full", px: 8, py: 6, fill: "bg-weak", radius: 4 }, [
+                  ui.text(clipCiLog(log || "(空日志)"), {
+                    size: 10,
+                    mono: true,
+                    color: "text-base",
+                    wrap: true,
+                    selectable: true,
+                  }),
+                ]),
+              )
+            }
+            runChildren.push(
+              ui.col(
+                {
+                  key: `ci-job:${job.id}`,
+                  w: "full",
+                  gap: 3,
+                  px: 8,
+                  py: 6,
+                  fill: "bg-base",
+                  radius: 4,
+                  border: "border-weak",
+                  borderWidth: 1,
+                },
+                jobChildren,
+              ),
+            )
+          }
+        }
+        sections.push(
+          ui.col(
+            {
+              key: `ci-run:${run.id}`,
+              w: "full",
+              gap: 4,
+              px: 10,
+              py: 8,
+              fill: "bg-weak",
+              border: "border-weak",
+              borderWidth: 1,
+              radius: 6,
+            },
+            runChildren,
+          ),
+        )
+      }
+    }
     sections.push(
       ui.row({ key: "comments-title", w: "full", gap: 6, align: "center" }, [
         ui.text(`评论（${item.comments.length}）`, { size: 12, weight: "semibold", color: "text-weak" }),
@@ -2286,6 +4326,38 @@ export default plugin.defineWindow((ctx) => {
         }),
       )
     }
+    sections.push(
+      ui.col(
+        { key: "comment-form", w: "full", gap: 6, px: 10, py: 8, fill: "bg-weak", border: "border-weak", borderWidth: 1, radius: 6 },
+        [
+          ui.text("发表评论", { key: "comment-form-title", size: 12, weight: "semibold", color: "text-weak" }),
+          ui.field({
+            key: "comment-body",
+            editor: commentEditor,
+            w: "full",
+            minH: 48,
+            maxH: 120,
+            multiline: true,
+            placeholder: "输入评论内容…",
+            disabled: busy,
+          }),
+          ui.row({ w: "full", gap: 6, align: "center", justify: "end" }, [
+            ui.button({
+              key: "comment-submit",
+              text: "发表评论",
+              icon: "comment",
+              size: "small",
+              variant: "contrast",
+              disabled: busy,
+              loading: state.action === "comment",
+              onPress: view.Handler(() => {
+                void commentAction(state)
+              }),
+            }),
+          ]),
+        ],
+      ),
+    )
 
     return ui.col({ w: "full", grow: 1, gap: 0 }, [
       toolbar,
@@ -2304,6 +4376,7 @@ export default plugin.defineWindow((ctx) => {
 
   function buildPulls(view: View, state: State): UiNode {
     if (state.detail && state.detail.kind === "pr") return buildGithubDetail(view, state, state.detail)
+    if (state.pullSearch) return buildSearchView(view, state, "pulls")
     const data = state.pulls
     const toolbar = ui.row(
       { key: "pulls-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 8, align: "center" },
@@ -2314,6 +4387,16 @@ export default plugin.defineWindow((ctx) => {
           ? [ui.badge({ key: "pulls-count", text: String(data?.items.length), variant: "subtle", mono: true }) as UiNode]
           : []),
         ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "pulls-search",
+          text: "搜索",
+          icon: "magnifying-glass",
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => {
+            void promptSearch(state, "pulls")
+          }),
+        }),
         ui.button({
           key: "pulls-refresh",
           text: "刷新",
@@ -2375,6 +4458,7 @@ export default plugin.defineWindow((ctx) => {
 
   function buildIssues(view: View, state: State): UiNode {
     if (state.detail && state.detail.kind === "issue") return buildGithubDetail(view, state, state.detail)
+    if (state.issueSearch) return buildSearchView(view, state, "issues")
     const data = state.issues
     const filterItems = ISSUES_FILTERS.map((item) => ({ id: item.id, label: item.label }))
     const toolbar = ui.row(
@@ -2386,6 +4470,28 @@ export default plugin.defineWindow((ctx) => {
           ? [ui.badge({ key: "issues-count", text: String(data?.items.length), variant: "subtle", mono: true }) as UiNode]
           : []),
         ui.spacer({ grow: 1 }),
+        ui.button({
+          key: "issues-new",
+          text: "新建",
+          icon: "plus",
+          size: "small",
+          variant: "ghost",
+          disabled: state.action === "createIssue",
+          onPress: view.Handler(() => {
+            state.issueFormOpen = true
+            bump(state)
+          }),
+        }),
+        ui.button({
+          key: "issues-search",
+          text: "搜索",
+          icon: "magnifying-glass",
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => {
+            void promptSearch(state, "issues")
+          }),
+        }),
         ui.segmented({
           key: "issues-filter",
           items: filterItems,
@@ -2415,6 +4521,9 @@ export default plugin.defineWindow((ctx) => {
         }),
       ],
     )
+    if (state.issueFormOpen) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, buildIssueForm(view, state)])
+    }
     if (!data && state.issuesLoading) {
       return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("clock", "读取 Issues…")])
     }
@@ -2454,6 +4563,496 @@ export default plugin.defineWindow((ctx) => {
         { key: "issues-list", w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 2 },
         data.items.map((issue) => buildIssueRow(state, issue)),
       ),
+    ])
+  }
+
+  function buildSearchRow(state: State, item: SearchItem): UiNode {
+    const kindLabel = item.kind === "pr" ? "PR" : "Issue"
+    const labels = item.labels.slice(0, 4).map((label) =>
+      ui.badge({ key: `label:${label.name}`, text: label.name, variant: "subtle" }),
+    )
+    const meta = [
+      `#${item.number}`,
+      item.author,
+      `${item.comments} 评论`,
+      relativeIso(item.updated),
+      item.kind === "pr" && item.head && item.base ? `${item.head} → ${item.base}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ")
+    return ui.row(
+      {
+        key: `search:${item.kind}:${item.repo}#${item.number}`,
+        w: "full",
+        px: 10,
+        py: 6,
+        gap: 8,
+        align: "center",
+        hover: "surface-hover",
+        radius: 6,
+        onPress: () => openGithubItem(state, item.kind, item.number, item.repo),
+      },
+      [
+        ui.icon(item.kind === "pr" ? "review" : "bubble-5", {
+          size: 14,
+          color: item.state === "OPEN" ? "accent" : "text-weak",
+        }),
+        ui.col({ grow: 1, shrink: true, gap: 2 }, [
+          ui.row({ w: "full", gap: 6, align: "center" }, [
+            ui.badge({ text: githubStateLabel(item.state, item.draft), variant: githubStateVariant(item.state, item.draft) }),
+            ui.badge({ text: kindLabel, variant: "subtle" }),
+            ui.text(item.title || "(无标题)", {
+              size: 12,
+              weight: "medium",
+              color: "text-strong",
+              grow: 1,
+              shrink: true,
+              truncate: true,
+              wrap: false,
+            }),
+          ]),
+          ui.text(meta, { size: 11, color: "text-weak", truncate: true, wrap: false }),
+          ...(labels.length > 0 ? [ui.row({ w: "full", gap: 4, align: "center", wrap: true }, labels) as UiNode] : []),
+        ]),
+        ...(item.kind === "pr" && item.checks !== "none"
+          ? [
+              ui.badge({
+                key: "checks",
+                text: item.checks === "success" ? "检查通过" : item.checks === "failure" ? "检查失败" : "检查中",
+                variant: item.checks === "success" ? "success" : item.checks === "failure" ? "danger" : "warning",
+              }) as UiNode,
+            ]
+          : []),
+      ],
+    )
+  }
+
+  function buildSearchView(view: View, state: State, scope: "pulls" | "issues"): UiNode {
+    const search = searchFor(state, scope)
+    if (!search) return ui.box({})
+    const busy = !!state.action || state.refreshing
+    const title = scope === "pulls" ? "搜索 Pull Requests" : "搜索 Issues"
+    const toolbar = ui.row(
+      { key: "gh-search-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 8, align: "center" },
+      [
+        ui.icon("magnifying-glass", { size: 14, color: "text-weak" }),
+        ui.text(title, { size: 12, weight: "semibold", color: "text-strong" }),
+        ui.badge({ key: "search-total", text: `共 ${search.total} 条`, variant: "subtle", mono: true }),
+        ui.spacer({ grow: 1 }),
+        ui.text(search.query, { size: 11, color: "text-weak", shrink: true, truncate: true, wrap: false }),
+        ui.button({
+          key: "search-edit",
+          text: "改条件",
+          icon: "edit",
+          size: "small",
+          variant: "ghost",
+          disabled: search.loading || busy,
+          onPress: view.Handler(() => {
+            void promptSearch(state, scope)
+          }),
+        }),
+        ui.button({
+          key: "search-clear",
+          text: "清除",
+          icon: "close",
+          size: "small",
+          variant: "ghost",
+          disabled: search.loading,
+          onPress: view.Handler(() => clearSearch(state, scope)),
+        }),
+        ui.iconButton({
+          key: "search-refresh",
+          icon: "refresh",
+          label: "刷新搜索",
+          size: "small",
+          variant: "ghost",
+          disabled: search.loading,
+          onPress: view.Handler(() => {
+            void runSearch(state, scope, search.query, null, false)
+          }),
+        }),
+      ],
+    )
+    const children: UiNode[] = [toolbar]
+    if (search.error) {
+      children.push(
+        ui.box({ key: "search-error", w: "full", px: 8, pt: 6 }, [
+          buildGithubErrorRow(view, `搜索失败：${search.error}`, () => {
+            void runSearch(state, scope, search.query, null, false)
+          }),
+        ]),
+      )
+    }
+    if (search.loading && search.items.length === 0) {
+      children.push(messageBox("clock", "搜索中…"))
+    } else if (search.items.length === 0 && !search.error) {
+      children.push(messageBox("magnifying-glass", "没有匹配结果"))
+    } else if (search.items.length > 0) {
+      const rows: UiNode[] = search.items.map((item) => buildSearchRow(state, item))
+      if (search.cursor) {
+        rows.push(
+          ui.row({ key: "search-more-row", w: "full", px: 10, py: 8, align: "center" }, [
+            ui.button({
+              key: "search-more",
+              text: search.loading ? "加载中…" : "加载更多",
+              icon: "expand",
+              size: "small",
+              variant: "ghost",
+              disabled: search.loading,
+              onPress: view.Handler(() => {
+                if (search.cursor) void runSearch(state, scope, search.query, search.cursor, true)
+              }),
+            }),
+          ]),
+        )
+      } else {
+        rows.push(
+          ui.text(`已显示全部 ${search.items.length} 条`, {
+            key: "search-end",
+            size: 11,
+            color: "text-weaker",
+          }),
+        )
+      }
+      children.push(
+        ui.col({ key: "gh-search-list", w: "full", grow: 1, scrollY: true, px: 8, pb: 10, gap: 2 }, rows),
+      )
+    }
+    return ui.col({ w: "full", grow: 1, gap: 0 }, children)
+  }
+
+  function buildIssueForm(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    return ui.col({ key: "issue-form", w: "full", grow: 1, scrollY: true, px: 10, py: 8, gap: 8 }, [
+      ui.text("新建 Issue", { size: 13, weight: "semibold", color: "text-strong" }),
+      ui.field({
+        key: "issue-title",
+        editor: issueTitleEditor,
+        w: "full",
+        placeholder: "标题（必填）",
+        disabled: busy,
+        onSubmit: view.Handler(() => {
+          void createIssueAction(state)
+        }),
+      }),
+      ui.field({
+        key: "issue-body",
+        editor: issueBodyEditor,
+        w: "full",
+        minH: 120,
+        maxH: 300,
+        multiline: true,
+        placeholder: "描述内容（可选）",
+        disabled: busy,
+      }),
+      ui.row({ w: "full", gap: 6, align: "center" }, [
+        ui.button({
+          key: "issue-create-submit",
+          text: "创建 Issue",
+          icon: "check",
+          size: "small",
+          variant: "contrast",
+          disabled: busy,
+          loading: state.action === "createIssue",
+          onPress: view.Handler(() => {
+            void createIssueAction(state)
+          }),
+        }),
+        ui.button({
+          key: "issue-create-cancel",
+          text: "取消",
+          icon: "close",
+          size: "small",
+          variant: "ghost",
+          disabled: busy,
+          onPress: view.Handler(() => {
+            state.issueFormOpen = false
+            bump(state)
+          }),
+        }),
+      ]),
+    ])
+  }
+
+  function buildAgentActionCard(view: View, state: State, action: AgentAction): UiNode {
+    const busy = !!state.action || state.refreshing
+    const payload = agentPayloadSummary(action)
+    const children: UiNode[] = [
+      ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.badge({ text: agentKindLabel(action.kind), variant: "subtle" }),
+        ui.badge({ text: agentStatusLabel(action.status), variant: agentStatusVariant(action.status) }),
+        ...(action.edited ? [ui.badge({ key: "edited", text: "用户已编辑", variant: "accent" }) as UiNode] : []),
+        ui.text(`${action.repo}#${action.number}${action.title ? ` · ${action.title}` : ""}`, {
+          size: 12,
+          weight: "medium",
+          color: "text-strong",
+          grow: 1,
+          shrink: true,
+          truncate: true,
+          wrap: false,
+        }),
+        ui.text(relativeTime(Math.floor((action.createdAt || Date.now()) / 1000)), {
+          size: 10,
+          color: "text-weaker",
+        }),
+      ]),
+    ]
+    if (payload) {
+      children.push(ui.text(payload, { size: 11, color: "text-base", wrap: true, selectable: true }))
+    }
+    if (action.note) {
+      children.push(ui.text(`说明：${action.note}`, { size: 10, color: "text-weak", wrap: true }))
+    }
+    if (action.error) {
+      children.push(ui.text(`错误：${action.error}`, { size: 11, color: "status-danger", wrap: true, selectable: true }))
+    }
+    if (action.status === "proposed") {
+      const editable = action.kind === "comment" || action.kind === "close" || action.kind === "reopen" || action.kind === "label" || action.kind === "assign"
+      children.push(
+        ui.row({ w: "full", gap: 6, align: "center", justify: "end" }, [
+          ...(editable
+            ? [
+                ui.button({
+                  key: `agent-edit:${action.id}`,
+                  text: "编辑",
+                  icon: "edit",
+                  size: "small",
+                  variant: "ghost",
+                  disabled: busy,
+                  onPress: view.Handler(() => {
+                    void editAgentAction(state, action)
+                  }),
+                }) as UiNode,
+              ]
+            : []),
+          ui.button({
+            key: `agent-skip:${action.id}`,
+            text: "跳过",
+            icon: "close",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void decideAgentActions(state, [action.id], "skip")
+            }),
+          }),
+          ui.button({
+            key: `agent-approve:${action.id}`,
+            text: "批准",
+            icon: "check",
+            size: "small",
+            variant: "contrast",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void decideAgentActions(state, [action.id], "approve")
+            }),
+          }),
+        ]),
+      )
+    } else {
+      const actions: UiNode[] = []
+      if (action.status === "done") {
+        actions.push(
+          ui.button({
+            key: `agent-undo:${action.id}`,
+            text: "撤销",
+            icon: "outline-undo",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void agentUndoAction(state, action.id)
+            }),
+          }),
+        )
+      }
+      if (action.status === "failed") {
+        actions.push(
+          ui.button({
+            key: `agent-retry:${action.id}`,
+            text: "重试",
+            icon: "refresh",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void agentRetryAction(state, action.id)
+            }),
+          }),
+        )
+      }
+      if (action.status === "skipped") {
+        actions.push(
+          ui.button({
+            key: `agent-reset:${action.id}`,
+            text: "重新待审",
+            icon: "reset",
+            size: "small",
+            variant: "ghost",
+            disabled: busy,
+            onPress: view.Handler(() => {
+              void decideAgentActions(state, [action.id], "reset")
+            }),
+          }),
+        )
+      }
+      if (actions.length > 0) {
+        children.push(ui.row({ w: "full", gap: 6, align: "center", justify: "end" }, actions))
+      }
+    }
+    return ui.col(
+      {
+        key: `agent:${action.id}`,
+        w: "full",
+        px: 10,
+        py: 8,
+        gap: 4,
+        fill: "bg-weak",
+        border: "border-weak",
+        borderWidth: 1,
+        radius: 6,
+      },
+      children,
+    )
+  }
+
+  function buildAgent(view: View, state: State): UiNode {
+    const busy = !!state.action || state.refreshing
+    const queue = state.agentQueue
+    const pending = (queue?.actions ?? [])
+      .filter((action) => action.status === "proposed")
+      .slice()
+      .sort((a, b) => a.createdAt - b.createdAt)
+    const recent = (queue?.actions ?? [])
+      .filter((action) => action.status !== "proposed")
+      .slice()
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+    const toolbar = ui.row(
+      { key: "agent-toolbar", w: "full", px: 10, pt: 8, pb: 6, gap: 8, align: "center", wrap: true },
+      [
+        ui.icon("checklist", { size: 14, color: "text-weak" }),
+        ui.text("Agent GitHub 操作", { size: 12, weight: "semibold", color: "text-strong" }),
+        ...(pending.length > 0
+          ? [ui.badge({ key: "agent-pending-count", text: `待审批 ${pending.length}`, variant: "warning" }) as UiNode]
+          : []),
+        ui.spacer({ grow: 1 }),
+        ui.text("自动执行", { size: 11, color: "text-weak" }),
+        ui.switch({
+          key: "agent-auto",
+          checked: !!queue?.auto,
+          disabled: busy || state.agentLoading || !queue,
+          onChange: view.Handler((event) => {
+            const next = event.checked === true
+            if (next === !!queue?.auto) return
+            void toggleAgentAuto(state, next)
+          }),
+        }),
+        ui.iconButton({
+          key: "agent-refresh",
+          icon: "refresh",
+          label: "刷新 Agent 操作",
+          help: "重新读取本会话的 Agent GitHub 操作",
+          size: "small",
+          variant: "ghost",
+          disabled: state.agentLoading || busy,
+          onPress: view.Handler(() => {
+            void loadAgentQueue(state)
+          }),
+        }),
+      ],
+    )
+    if (!queue && state.agentLoading) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("clock", "读取 Agent GitHub 操作…")])
+    }
+    if (!queue && state.agentError) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [
+        toolbar,
+        ui.box({ w: "full", px: 8, pt: 6 }, [
+          buildGithubErrorRow(view, `读取 Agent 操作失败：${state.agentError}`, () => {
+            void loadAgentQueue(state)
+          }),
+        ]),
+      ])
+    }
+    if (!queue) {
+      return ui.col({ w: "full", grow: 1, gap: 0 }, [toolbar, messageBox("checklist", "打开审批标签页以读取 Agent 操作")])
+    }
+    const sections: UiNode[] = []
+    if (state.agentError) {
+      sections.push(
+        ui.box({ key: "agent-error", w: "full" }, [
+          buildGithubErrorRow(view, `刷新失败：${state.agentError}`, () => {
+            void loadAgentQueue(state)
+          }),
+        ]),
+      )
+    }
+    if (pending.length > 0) {
+      sections.push(
+        ui.row({ key: "agent-pending-header", w: "full", gap: 6, align: "center", wrap: true }, [
+          ui.text("待审批", { size: 11, weight: "semibold", color: "text-weak" }),
+          ui.badge({ text: String(pending.length), variant: "subtle", mono: true }),
+          ui.spacer({ grow: 1 }),
+          ...(pending.length > 1
+            ? [
+                ui.button({
+                  key: "agent-skip-all",
+                  text: "全部跳过",
+                  icon: "close",
+                  size: "small",
+                  variant: "ghost",
+                  disabled: busy,
+                  onPress: view.Handler(() => {
+                    void decideAgentActions(
+                      state,
+                      pending.map((action) => action.id),
+                      "skip",
+                    )
+                  }),
+                }) as UiNode,
+                ui.button({
+                  key: "agent-approve-all",
+                  text: "全部批准",
+                  icon: "check",
+                  size: "small",
+                  variant: "contrast",
+                  disabled: busy,
+                  onPress: view.Handler(() => {
+                    void decideAgentActions(
+                      state,
+                      pending.map((action) => action.id),
+                      "approve",
+                    )
+                  }),
+                }) as UiNode,
+              ]
+            : []),
+        ]),
+      )
+      for (const action of pending) sections.push(buildAgentActionCard(view, state, action))
+    } else {
+      sections.push(
+        ui.row({ key: "agent-pending-empty", w: "full", px: 10, py: 8, gap: 6, align: "center" }, [
+          ui.icon("circle-check", { size: 14, color: "status-success" }),
+          ui.text("没有待审批的 Agent GitHub 操作", { size: 12, color: "text-weak" }),
+        ]),
+      )
+    }
+    if (recent.length > 0) {
+      sections.push(
+        ui.row({ key: "agent-recent-header", w: "full", gap: 6, align: "center" }, [
+          ui.text("最近操作", { size: 11, weight: "semibold", color: "text-weak" }),
+          ui.badge({ text: String(recent.length), variant: "subtle", mono: true }),
+        ]),
+      )
+      for (const action of recent.slice(0, 30)) sections.push(buildAgentActionCard(view, state, action))
+    }
+    if (queue.actions.length === 0) {
+      sections.push(messageBox("checklist", "本会话还没有 Agent 提议或执行的 GitHub 操作"))
+    }
+    return ui.col({ w: "full", grow: 1, gap: 0 }, [
+      toolbar,
+      ui.col({ key: "agent-scroll", w: "full", grow: 1, scrollY: true, px: 10, pb: 12, gap: 6 }, sections),
     ])
   }
 
@@ -2606,6 +5205,8 @@ export default plugin.defineWindow((ctx) => {
       content = buildPulls(view, state)
     } else if (state.tab === "issues" && githubEnabled()) {
       content = buildIssues(view, state)
+    } else if (state.tab === "agent" && githubEnabled()) {
+      content = buildAgent(view, state)
     } else {
       content = buildChanges(view, state)
     }
@@ -2623,8 +5224,8 @@ export default plugin.defineWindow((ctx) => {
 
   ctx.AddSetting({
     id: "github-tabs",
-    title: "显示 GitHub PR / Issue 标签",
-    description: "在 Git 面板中显示 Pull Requests 与 Issues 列表和详情页（需要本机 gh 已登录）",
+    title: "显示 GitHub PR / Issue / 审批 标签",
+    description: "在 Git 面板中显示 Pull Requests、Issues 与 Agent 待审批操作（需要本机 gh 已登录）",
     keywords: "github pull request issue pr 标签",
     render: (view) =>
       ui.switch({

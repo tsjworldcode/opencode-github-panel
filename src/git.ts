@@ -1,4 +1,4 @@
-import type { Branch, Can, Check, Commit, FileChange, Issue, Item, ItemRef, Label, PullRequest, Pulls, Ref, Remote } from "./schemas"
+import type { Branch, Can, Check, Commit, FileChange, Issue, Item, ItemRef, Label, PullRequest, Pulls, Ref, Remote, Worktree } from "./schemas"
 
 export const FIELD = "\x1f"
 export const RECORD = "\x1e"
@@ -180,6 +180,49 @@ export function parseWorktrees(output: string): Map<string, string> {
       return [[branch, path]]
     }),
   )
+}
+
+/**
+ * Parses `git worktree list --porcelain` into one entry per checkout. `current` is the top-level folder read alongside
+ * it: Windows paths are compared case-insensitively and both separators are accepted, since git prints forward slashes.
+ */
+export function parseWorktreeList(output: string, current = ""): Worktree[] {
+  const normalize = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+  const here = normalize(current)
+  return output
+    .split(/\n\n+/)
+    .flatMap((record): Worktree[] => {
+      const lines = record
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+      const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
+      if (!path) return []
+      const branch = lines.find((line) => line.startsWith("branch refs/heads/"))?.slice("branch refs/heads/".length) ?? null
+      return [
+        {
+          path,
+          branch,
+          head: lines.find((line) => line.startsWith("HEAD "))?.slice("HEAD ".length) ?? "",
+          bare: lines.includes("bare"),
+          detached: lines.includes("detached"),
+          locked: lines.some((line) => line === "locked" || line.startsWith("locked ")),
+          prunable: lines.some((line) => line === "prunable" || line.startsWith("prunable ")),
+          current: here !== "" && normalize(path) === here,
+        },
+      ]
+    })
+}
+
+/** Parses `git stash list --format=%gd%x1f%cI%x1f%gs`, one stash per line. */
+export function parseStashes(output: string): { selector: string; message: string; date: string }[] {
+  return output
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0)
+    .map((line) => {
+      const [selector = "", date = "", message = ""] = line.split("\x1f")
+      return { selector: selector.trim(), message, date }
+    })
 }
 
 /**

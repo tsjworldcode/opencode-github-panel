@@ -67,6 +67,8 @@ const reads = new Set<string>([
   "agentActions",
   "agentRecent",
   "reviewDrafts",
+  "stashList",
+  "worktrees",
 ])
 
 /**
@@ -249,6 +251,9 @@ const repositoryWrites: Partial<Record<keyof typeof methods, "local" | "remote">
   continue: "local",
   stash: "local",
   stashPop: "local",
+  stashDrop: "local",
+  worktreeAdd: "local",
+  worktreeRemove: "local",
   deleteRemoteBranch: "remote",
   fetch: "remote",
   pull: "remote",

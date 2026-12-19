@@ -82,6 +82,28 @@ export const Branch = Schema.Struct({
 })
 export type Branch = typeof Branch.Type
 
+/** One entry of `git stash list`, newest first: `stash@{0}` is the most recent. */
+export const Stash = Schema.Struct({
+  selector: Schema.String,
+  message: Schema.String,
+  /** The stash commit's ISO 8601 date. */
+  date: Schema.String,
+})
+export type Stash = typeof Stash.Type
+
+/** One checkout of the repository from `git worktree list`: the main checkout and every linked worktree. */
+export const Worktree = Schema.Struct({
+  path: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  head: Schema.String,
+  bare: Schema.Boolean,
+  detached: Schema.Boolean,
+  locked: Schema.Boolean,
+  prunable: Schema.Boolean,
+  current: Schema.Boolean,
+})
+export type Worktree = typeof Worktree.Type
+
 /**
  * What the signed-in user may do with an issue or pull request, as GitHub answers it. Absent when the source does not
  * say (an older server part): the panel then offers everything and GitHub refuses what is not allowed.
@@ -648,7 +670,22 @@ export const methods = {
   push: { input: Schema.Struct({ cwd: Schema.String, force: Schema.Boolean }), output: Output },
   pushBranch: { input: Schema.Struct({ cwd: Schema.String, name: Schema.String }), output: Output },
   stash: { input: Cwd, output: Output },
-  stashPop: { input: Cwd, output: Output },
+  /** Pops the newest stash, or the one `selector` names (`stash@{2}`). */
+  stashPop: { input: Schema.Struct({ cwd: Schema.String, selector: Schema.optional(Schema.String) }), output: Output },
+  stashList: { input: Cwd, output: Schema.Array(Stash) },
+  stashDrop: { input: Schema.Struct({ cwd: Schema.String, selector: Schema.String }), output: Output },
+  worktrees: { input: Cwd, output: Schema.Array(Worktree) },
+  /** Adds a worktree at `path`: on a new branch (`create`), an existing branch, or detached HEAD when `branch` is null. */
+  worktreeAdd: {
+    input: Schema.Struct({
+      cwd: Schema.String,
+      path: Schema.String,
+      branch: Schema.NullOr(Schema.String),
+      create: Schema.Boolean,
+    }),
+    output: Output,
+  },
+  worktreeRemove: { input: Schema.Struct({ cwd: Schema.String, path: Schema.String, force: Schema.Boolean }), output: Output },
   createPr: {
     input: Schema.Struct({
       cwd: Schema.String,

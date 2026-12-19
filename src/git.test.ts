@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { layout } from "./graph"
-import { parseBranches, parseDecorations, parseLog, parseRemote, parseStatus, parseWorktrees, pullFor } from "./git"
+import { parseBranches, parseDecorations, parseLog, parseRemote, parseStashes, parseStatus, parseWorktreeList, parseWorktrees, pullFor } from "./git"
 import type { PullRequest } from "./schemas"
 
 describe("parseStatus", () => {
@@ -119,6 +119,45 @@ test("parseWorktrees and the worktree of each branch", () => {
   ])
   expect("worktree" in (parseBranches(refs, worktrees)[1] ?? {})).toBe(false)
   expect(parseWorktrees("")).toEqual(new Map())
+})
+
+test("parseWorktreeList and parseStashes", () => {
+  const porcelain = [
+    "worktree E:/repo",
+    "HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "branch refs/heads/main",
+    "",
+    "worktree E:/repo-wt",
+    "HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "branch refs/heads/feature",
+    "locked",
+    "",
+    "worktree E:/detached",
+    "HEAD cccccccccccccccccccccccccccccccccccccccc",
+    "detached",
+    "",
+    "worktree E:/gone",
+    "HEAD dddddddddddddddddddddddddddddddddddddddd",
+    "branch refs/heads/old",
+    "prunable gitdir file points to non-existent location",
+    "",
+  ].join("\n")
+  const list = parseWorktreeList(porcelain, "e:\\repo\\")
+  expect(list).toEqual([
+    { path: "E:/repo", branch: "main", head: "a".repeat(40), bare: false, detached: false, locked: false, prunable: false, current: true },
+    { path: "E:/repo-wt", branch: "feature", head: "b".repeat(40), bare: false, detached: false, locked: true, prunable: false, current: false },
+    { path: "E:/detached", branch: null, head: "c".repeat(40), bare: false, detached: true, locked: false, prunable: false, current: false },
+    { path: "E:/gone", branch: "old", head: "d".repeat(40), bare: false, detached: false, locked: false, prunable: true, current: false },
+  ])
+  expect(parseWorktreeList("")).toEqual([])
+  const stashes = parseStashes(
+    ["stash@{0}\x1f2026-12-18T10:00:00+08:00\x1fWIP on main: aaa head", "stash@{1}\x1f2026-12-17T09:00:00+08:00\x1fon feature: work"].join("\n") + "\n",
+  )
+  expect(stashes).toEqual([
+    { selector: "stash@{0}", date: "2026-12-18T10:00:00+08:00", message: "WIP on main: aaa head" },
+    { selector: "stash@{1}", date: "2026-12-17T09:00:00+08:00", message: "on feature: work" },
+  ])
+  expect(parseStashes("")).toEqual([])
 })
 
 test("parseRemote", () => {

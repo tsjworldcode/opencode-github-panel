@@ -5,7 +5,7 @@ import { homedir } from "node:os"
 import { basename, delimiter, isAbsolute, join } from "node:path"
 import type { events, Issues, Item, methods, Overview, PullRequest, Pulls } from "./schemas"
 import { apiPath, createGitHub, remember } from "./github"
-import { BRANCH_FORMAT, ITEM_QUERY, VIEWER_FIELDS, viewerCan, LOG_FORMAT, parseBranches, parseGqlItem, parseIssues, parseLog, parseRemote, parseStatus, parseWorktrees, FIELD, type GqlItem } from "./git"
+import { BRANCH_FORMAT, ITEM_QUERY, VIEWER_FIELDS, viewerCan, LOG_FORMAT, parseBranches, parseGqlItem, parseIssues, parseLog, parseRemote, parseStashes, parseStatus, parseWorktreeList, parseWorktrees, FIELD, type GqlItem } from "./git"
 
 const ISSUE_FIELDS = "number,title,state,url,author,labels,assignees,updatedAt"
 // How long a checkout's folders, remote and default branch are reused before git is asked again.
@@ -794,7 +794,30 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
         return git(cwd, ["push", "-u", repo?.name ?? "origin", arg(name)])
       }, true),
     stash: ({ cwd }) => write(cwd, ["stash", "push", "--include-untracked"]),
-    stashPop: ({ cwd }) => write(cwd, ["stash", "pop"]),
+    stashPop: ({ cwd, selector }) =>
+      write(cwd, ["stash", "pop", ...(selector ? [stashSelector(selector)] : [])]),
+    stashList: async ({ cwd }) => parseStashes(await git(cwd, ["stash", "list", "--format=%gd%x1f%cI%x1f%gs"])),
+    stashDrop: ({ cwd, selector }) => write(cwd, ["stash", "drop", stashSelector(selector)]),
+    worktrees: async ({ cwd }) => {
+      const [list, top] = await Promise.all([
+        git(cwd, ["worktree", "list", "--porcelain"]),
+        probe(cwd, ["rev-parse", "--show-toplevel"]),
+      ])
+      return parseWorktreeList(list, top.trim())
+    },
+    worktreeAdd: ({ cwd, path: folder, branch, create }) => {
+      const name = branch === null ? null : arg(branch)
+      if (create && !name) throw new Error("A new worktree branch needs a name.")
+      // 新建分支：git worktree add -b <name> <path>；现有分支：git worktree add <path> <name>；否则分离 HEAD。
+      const args = name
+        ? create
+          ? ["worktree", "add", "-b", name, arg(folder)]
+          : ["worktree", "add", arg(folder), name]
+        : ["worktree", "add", "--detach", arg(folder)]
+      return write(cwd, args)
+    },
+    worktreeRemove: ({ cwd, path: folder, force }) =>
+      write(cwd, ["worktree", "remove", ...(force ? ["--force"] : []), arg(folder)]),
     createPr: ({ cwd, title, body, base, draft }) =>
       mutate(cwd, async () => {
         const branch = await ensurePushed(cwd)
@@ -937,6 +960,12 @@ function ghError(reason: unknown) {
 function arg(value: string) {
   if (value.startsWith("-")) throw new Error(`"${value}" is not a valid name.`)
   return value
+}
+
+/** A stash selector as `git stash` takes it: only `stash@{N}`, never an option or another ref. */
+function stashSelector(selector: string) {
+  if (!/^stash@\{\d+\}$/.test(selector)) throw new Error(`"${selector}" is not a stash.`)
+  return selector
 }
 
 /** A path from `git status` as a pathspec: relative to the top of the work tree, with `*` and `[` taken literally. */

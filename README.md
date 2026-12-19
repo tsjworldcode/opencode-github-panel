@@ -30,6 +30,25 @@ OpenCode Desktop V2 no longer loads the legacy Electron `.cjs` GUI bundle. The V
   Pull Request list and detail page (state, draft, branch/diff stats, requested reviewers, checks, body, comments,
   open in browser) and Issue list with Open / Closed / All filter and detail page. Requires `gh` installed and logged
   in (`gh auth login`) and a GitHub remote. The toggle is persisted in the plugin `prefs` store.
+- **PR detail — files, reviews, merge, CI**: changed files with per-file additions/deletions and expandable patches;
+  reviews and review threads (reply, mark resolved/reopen); submit a review as comment, approve or request changes;
+  merge with merge/squash/rebase and optional branch deletion; toggle draft, check out the PR branch, close/reopen and
+  comment. When `gh` reports checks, the PR detail loads workflow runs: expand a run to see jobs and steps, view a
+  job's last 300 log lines, rerun failed jobs or the whole run, cancel an active run, or open it on GitHub.
+- **Issues — write actions**: create an Issue (title + body) from the Issues toolbar; comment, close (with
+  completed / not_planned / duplicate reason), reopen, and edit title, body, labels, assignees or milestone from the
+  detail `…` menu.
+- **Search & pagination**: PR and Issue toolbars have a Search button (prompt accepts GitHub search qualifiers,
+  excluding `repo:` / `is:pr` / `is:issue`); results show the total and load more pages with the server cursor.
+- **Agent approval tab (`审批`)**: reads the current session's Agent GitHub actions via `agentActions` and shows the
+  pending count badge. Proposed actions can be approved, skipped, reset or edited (comment body, close reason/duplicate
+  target, label/assignee lists); done actions can be undone and failed ones retried; finished actions stay in a recent
+  list. The Auto-run switch toggles `agentAuto` for the session.
+- **History operations**: expandable commit details now include copy hash, open on GitHub, cherry-pick and revert
+  (with confirmation); the History toolbar offers Undo last commit (`undoCommit`, keeps changes staged).
+- **Stash & worktree management**: the Changes tab lists stashes (`stashList`) with pop (any `stash@{N}`) and drop
+  (confirmation) actions; the Branches tab lists worktrees (`worktrees`) and can add a worktree on a new branch, an
+  existing branch or detached HEAD, and remove (or force-remove, with confirmation) linked worktrees.
 - **Left sidebar / session header entry**: a compact Git row in the session sidebar and a Git chip in the session
   header show the current session's branch and working-tree summary (changed files, ahead/behind, stash count);
   clicking opens the full Git panel on the right.

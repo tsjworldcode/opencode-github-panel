@@ -159,3 +159,173 @@ export interface ItemDetail {
   links?: { repo: string; number: number }[]
   can?: { close: boolean; reopen: boolean; merge: boolean }
 }
+
+export interface ChangedFile {
+  path: string
+  previous: string | null
+  status: string
+  additions: number
+  deletions: number
+  patch: string | null
+}
+
+export interface ThreadComment {
+  id: string
+  author: string
+  body: string
+  created: string
+  hunk: string
+}
+
+export interface Thread {
+  id: string
+  resolved: boolean
+  outdated: boolean
+  path: string
+  line: number | null
+  side: string
+  comments: ThreadComment[]
+}
+
+export interface Review {
+  id: string
+  author: string
+  state: string
+  body: string
+  submitted: string | null
+}
+
+export interface Reviews {
+  reviews: Review[]
+  threads: Thread[]
+  mine: boolean
+}
+
+export interface Step {
+  number: number
+  name: string
+  status: string
+  conclusion: string
+}
+
+export interface Job {
+  id: number
+  name: string
+  status: string
+  conclusion: string
+  started: string | null
+  completed: string | null
+  steps: Step[]
+}
+
+export interface Run {
+  id: number
+  title: string
+  workflow: string
+  status: string
+  conclusion: string
+  branch: string
+  event: string
+  sha: string
+  created: string
+  url: string
+  attempt: number
+}
+
+export interface RunDetails {
+  run: Run
+  jobs: Job[]
+}
+
+export interface SearchItem {
+  kind: "issue" | "pr"
+  repo: string
+  number: number
+  title: string
+  state: "OPEN" | "CLOSED" | "MERGED"
+  reason?: string
+  draft: boolean
+  url: string
+  author: string
+  labels: Label[]
+  comments: number
+  created: string
+  updated: string
+  head: string | null
+  base: string | null
+  review: string | null
+  checks: "success" | "failure" | "pending" | "none"
+  can?: { close: boolean; reopen: boolean; merge: boolean }
+}
+
+export interface SearchPage {
+  total: number
+  items: SearchItem[]
+  cursor: string | null
+}
+
+export interface Stash {
+  selector: string
+  message: string
+  date: string
+}
+
+export interface Worktree {
+  path: string
+  branch: string | null
+  head: string
+  bare: boolean
+  detached: boolean
+  locked: boolean
+  prunable: boolean
+  current: boolean
+}
+
+export interface AgentPayload {
+  body?: string
+  reason?: string
+  duplicateOf?: number
+  add?: string[]
+  remove?: string[]
+  commentId?: number
+  command?: string
+}
+
+export interface AgentResult {
+  commentId?: number
+  url?: string
+  reason?: string
+  added?: string[]
+  removed?: string[]
+  noop?: boolean
+}
+
+export interface AgentAction {
+  id: string
+  sessionID: string
+  batch: string
+  repo: string
+  number: number
+  item: "issue" | "pr" | null
+  title: string
+  kind: string
+  payload: AgentPayload
+  note: string
+  status: string
+  error: string | null
+  result: AgentResult | null
+  source: "tool" | "shell" | "user"
+  undoOf: string | null
+  undoneBy: string | null
+  edited?: boolean
+  original?: AgentPayload
+  round?: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface AgentQueue {
+  auto: boolean
+  actions: AgentAction[]
+  triage?: unknown
+}
