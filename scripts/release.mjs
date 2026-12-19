@@ -154,11 +154,6 @@ if (!notesFile) {
 
 try {
   run("gh", ["release", "create", tag, "--repo", repo, "--title", releaseTitle, "--notes-file", notesFile])
-  const info = execFileSync("gh", ["release", "view", tag, "--repo", repo, "--json", "tagName,url,isDraft,isLatest"], {
-    cwd: root,
-    encoding: "utf8",
-  })
-  console.log(`release: 完成 → ${info.trim()}`)
 } catch (error) {
   console.error(`release: 提交与 tag ${tag} 已推送到 origin，但创建 GitHub Release 失败。修复后执行：`)
   console.error(`  gh release create ${tag} --repo ${repo} --title "${releaseTitle}" --notes-file <notes.md>`)
@@ -166,3 +161,12 @@ try {
 } finally {
   if (tempNotes) fs.rmSync(tempNotes, { force: true })
 }
+
+const info = JSON.parse(
+  execFileSync("gh", ["release", "view", tag, "--repo", repo, "--json", "tagName,url,isDraft,isPrerelease,publishedAt"], {
+    cwd: root,
+    encoding: "utf8",
+  }),
+)
+if (info.isDraft === true) fail(`Release ${tag} 仍是草稿，请手动检查`)
+console.log(`release: 完成 → ${info.tagName} ${info.url} publishedAt=${info.publishedAt}`)
