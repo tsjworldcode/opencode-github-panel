@@ -1,6 +1,6 @@
 {
   "name": "opencode-github-panel",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Git and GitHub side panel for OpenCode Desktop (V2 Psychoscript GUI fork): commit graph, branches, PRs, reviews, CI, issues, inbox, triage and Agent approvals",
   "keywords": [
     "opencode",
