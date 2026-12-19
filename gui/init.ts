@@ -117,6 +117,7 @@ interface State {
   diffText?: string
   diffError?: string
   diffLoading: boolean
+  diffExpanded?: boolean
   diffDoc?: DiffDocument
 }
 
@@ -267,6 +268,7 @@ export default plugin.defineWindow((ctx) => {
   function setDiffDoc(state: State, text: string | undefined) {
     state.diffDoc?.Close()
     state.diffDoc = undefined
+    state.diffExpanded = false
     if (!text || !text.trim()) return
     // 超长补丁退回纯文本预览，避免构造过大的原生 DiffDocument。
     if (text.split(/\r?\n/).length > 1500) return
@@ -1090,23 +1092,40 @@ export default plugin.defineWindow((ctx) => {
             ),
           )
         } else {
-          const text = clipDiff(state.diffText ?? "")
+          const rawDiff = state.diffText ?? ""
+          const totalLines = rawDiff.split(/\r?\n/).length
+          const text = state.diffExpanded ? rawDiff : clipDiff(rawDiff)
           children.push(
-            ui.box(
-              {
-                key: "diff-body",
-                w: "full",
-                ml: 28,
-                mb: 6,
-                px: 10,
-                py: 8,
-                fill: "bg-weak",
-                border: "border-weak",
-                borderWidth: 1,
-                radius: 6,
-              },
-              [ui.text(text, { size: 11, mono: true, color: "text-base", wrap: true, selectable: true })],
-            ),
+            ui.col({ key: "diff-body", w: "full", ml: 28, mb: 6, gap: 4 }, [
+              ui.box(
+                {
+                  key: "diff-text",
+                  w: "full",
+                  px: 10,
+                  py: 8,
+                  fill: "bg-weak",
+                  border: "border-weak",
+                  borderWidth: 1,
+                  radius: 6,
+                },
+                [ui.text(text, { size: 11, mono: true, color: "text-base", wrap: true, selectable: true })],
+              ),
+              ...(totalLines > 400
+                ? [
+                    ui.button({
+                      key: "diff-toggle",
+                      text: state.diffExpanded ? "收起差异" : `展开全部（共 ${totalLines} 行）`,
+                      icon: state.diffExpanded ? "collapse" : "expand",
+                      size: "small",
+                      variant: "ghost",
+                      onPress: view.Handler(() => {
+                        state.diffExpanded = !state.diffExpanded
+                        bump(state)
+                      }),
+                    }) as UiNode,
+                  ]
+                : []),
+            ]),
           )
         }
       }
