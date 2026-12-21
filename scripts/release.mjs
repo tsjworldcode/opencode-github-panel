@@ -12,6 +12,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const pkgPath = path.join(root, "package.json")
 const manifestPath = path.join(root, "gui", "plugin.toml")
 const readmePath = path.join(root, "README.md")
+// npm 10.x 对 Passkey 2FA 账号执行 publish 只报 EOTP；npm >= 11.15 才支持在交互终端里走浏览器 WebAuthn 认证。
+const MIN_PUBLISH_NPM = "11.15.0"
 
 const args = process.argv.slice(2)
 const flagsWithValue = new Set(["--notes", "--title"])
@@ -53,6 +55,35 @@ function run(command, args) {
     stdio: "inherit",
     shell: process.platform === "win32" && (command === "npx" || command === "npm"),
   })
+}
+
+function compareSemver(a, b) {
+  const pa = a.split(".").map(Number)
+  const pb = b.split(".").map(Number)
+  for (let index = 0; index < 3; index++) {
+    const diff = (pa[index] || 0) - (pb[index] || 0)
+    if (diff !== 0) return diff > 0 ? 1 : -1
+  }
+  return 0
+}
+
+function resolvePublishNpm() {
+  let version = ""
+  try {
+    version = execFileSync("npm", ["--version"], {
+      cwd: root,
+      encoding: "utf8",
+      shell: process.platform === "win32",
+    }).trim()
+  } catch {
+    version = ""
+  }
+  if (version && compareSemver(version, MIN_PUBLISH_NPM) >= 0) {
+    return { command: "npm", prefix: [], version }
+  }
+  // 旧版 npm 无法完成 Passkey 浏览器认证，回退到 npx 拉取支持 WebAuthn 的新版 npm 发布。
+  console.log(`release: 全局 npm ${version || "(未检测到)"} 低于 ${MIN_PUBLISH_NPM}，改用 npx --yes npm@${MIN_PUBLISH_NPM}`)
+  return { command: "npx", prefix: ["--yes", `npm@${MIN_PUBLISH_NPM}`], version: `${MIN_PUBLISH_NPM} (npx)` }
 }
 
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"))
@@ -112,7 +143,13 @@ if (!skipChecks) {
 pkg.version = next
 fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n")
 fs.writeFileSync(manifestPath, manifest.replace(/^version = "([^"]+)"$/m, `version = "${next}"`))
-fs.writeFileSync(readmePath, readme.replace(`current version **${current}**`, `current version **${next}**`))
+// 同时更新本地克隆示例里的 --branch vX.Y.Z，避免 README 版本号与发布 tag 脱节。
+fs.writeFileSync(
+  readmePath,
+  readme
+    .replace(`current version **${current}**`, `current version **${next}**`)
+    .replace(/--branch v\d+\.\d+\.\d+/g, `--branch v${next}`),
+)
 
 const releaseTitle = titleArg || `v${next}`
 const commitMessage = `release：发布 v${next} — 同步 package.json / gui/plugin.toml / README 版本并打 tag、发布 GitHub Release`
@@ -145,7 +182,7 @@ if (!notesFile) {
     "## Install",
     "",
     "```sh",
-    "opencode plugin add github:tsjworldcode/opencode-github-panel",
+    `opencode plugin add ${pkg.name}`,
     "```",
     "",
   ]
@@ -176,18 +213,23 @@ console.log(`release: GitHub Release 完成 → ${info.tagName} ${info.url} publ
 if (skipNpm) {
   console.log("release: 已按 --skip-npm 跳过 npm publish")
 } else {
+  const publishNpm = resolvePublishNpm()
+  const npmPublishArgs = [...publishNpm.prefix, "publish", "--access", "public"]
+  const npmViewArgs = [...publishNpm.prefix, "view", pkg.name, "version"]
   try {
-    run("npm", ["publish", "--access", "public"])
+    // 需在可交互终端运行：npm >= 11.15 会给出认证链接，在浏览器用 Passkey 确认后自动继续发布。
+    run(publishNpm.command, npmPublishArgs)
   } catch (error) {
-    console.error(`release: Git tag ${tag} 与 GitHub Release 已完成，但 npm publish 失败。修复登录/2FA 后执行：`)
-    console.error("  npm publish --access public")
+    console.error(`release: Git tag ${tag} 与 GitHub Release 已完成，但 npm publish 失败。`)
+    console.error(`  需在可交互终端（TTY）运行，并在浏览器用 npm 账号的 Passkey 确认；npm CLI 需 >= ${MIN_PUBLISH_NPM}。`)
+    console.error(`  修复后可重跑：${publishNpm.command} ${npmPublishArgs.join(" ")}`)
     throw error
   }
-  const published = execFileSync("npm", ["view", pkg.name, "version"], {
+  const published = execFileSync(publishNpm.command, npmViewArgs, {
     cwd: root,
     encoding: "utf8",
     shell: process.platform === "win32",
   }).trim()
   if (published !== next) fail(`npm 最新版本校验失败：期望 ${next}，实际 ${published || "(空)"}`)
-  console.log(`release: npm 发布完成 → ${pkg.name}@${published}`)
+  console.log(`release: npm 发布完成 → ${pkg.name}@${published} (npm ${publishNpm.version})`)
 }

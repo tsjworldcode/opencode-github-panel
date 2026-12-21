@@ -38,7 +38,8 @@ file; Windows: `%USERPROFILE%\.config\opencode\opencode.json`):
 - **Remove any old `"opencode-github-panel"` entry** (legacy npm 0.2.3 or a previous local path) so only the scoped
   V2 fork loads.
 - This installs from the npm registry, so it is **not** affected by the CLI 2.6.6 Git-dependency bug described in
-  Option C (npm-registry plugin adds were verified on CLI 2.6.6 in an isolated profile).
+  Option C (verified on CLI 2.6.6 in an isolated profile with `@tsjworldcode/opencode-github-panel@0.8.0`:
+  `opencode plugin add` exits 0 and `opencode plugin list` reports `github-panel 0.8.0 @tsjworldcode/opencode-github-panel`).
 - Verify with `opencode plugin list`; restart/reload OpenCode Desktop, approve the plugin prompt
   (`capabilities = ["server-write"]`, store `prefs`), then use the **Git & GitHub** sidebar entry.
 - Upgrade later with `opencode plugin add @tsjworldcode/opencode-github-panel` (or `opencode plugin update`), then
@@ -134,8 +135,8 @@ one-command install; the local clone remains the offline fallback.
   (see [Releases](https://github.com/tsjworldcode/opencode-github-panel/releases)) and a published npm version of
   `@tsjworldcode/opencode-github-panel` on the public registry; pushing a commit alone is not enough.
 - After committing code changes on a clean `main`, one command bumps all three version locations, runs TypeScript
-  checks, commits, pushes the commit and tag, creates the Release, publishes to npm (`npm publish --access public`),
-  and verifies both the Release and `npm view @tsjworldcode/opencode-github-panel version`:
+  checks, commits, pushes the commit and tag, creates the Release, publishes to npm and verifies both the Release
+  and `npm view @tsjworldcode/opencode-github-panel version`:
 
   ```sh
   node scripts/release.mjs patch --notes ../release-notes.md
@@ -143,9 +144,16 @@ one-command install; the local clone remains the offline fallback.
   # --skip-npm skips npm publish for offline testing
   ```
 
-  Release notes should include the change summary, install command, upgrade notes (manifest/store/permission changes)
-  and verification results. Changing `gui/plugin.toml` version/capability triggers the plugin approval prompt on
-  OpenCode Desktop.
+- **npm publish needs npm CLI >= 11.15.0 and an interactive terminal**: the npm account uses Passkey (WebAuthn) 2FA,
+  and older CLIs (such as npm 10.8.2) fail with `EOTP` instead of offering browser authentication. npm 11.15+ prints
+  or opens an authentication URL; confirm it in a browser with the saved npm Passkey and the publish continues
+  automatically. If the global npm is older, `scripts/release.mjs` automatically falls back to
+  `npx --yes npm@11.15.0`. A non-interactive shell only prints the auth URL and exits with `EOTP`; rerun the publish
+  command from a normal terminal window.
+- Release notes should include the change summary, install command
+  `opencode plugin add @tsjworldcode/opencode-github-panel` (not `github:...`), upgrade notes
+  (manifest/store/permission changes) and verification results. Changing `gui/plugin.toml` version/capability triggers
+  the plugin approval prompt on OpenCode Desktop.
 
 ## OpenCode Desktop V2 fork features
 
@@ -371,8 +379,9 @@ This section is for the original **V1 Electron GUI** from upstream
 this V2 fork.
 
 - OpenCode Desktop **V2** users: follow [Quick start](#quick-start--opencode-desktop-v2) above. On CLI 2.6.6 use
-  **Option A** (local clone from a tag + explicit path in `opencode.json`). Do **not** leave the legacy npm
-  `"opencode-github-panel"` (0.2.3) in `plugins` alongside the V2 fork; remove the old entry so only one plugin loads.
+  **Option A** (npm package `@tsjworldcode/opencode-github-panel`) or **Option B** (local clone from a tag + explicit
+  path in `opencode.json`). Do **not** leave the legacy npm `"opencode-github-panel"` (0.2.3) in `plugins` alongside
+  the V2 fork; remove the old entry so only one plugin loads.
 - V1 users: install upstream `opencode-github-panel` from npm as documented in the upstream README, or clone upstream
   and run `bun install && bun run build` to produce `dist/gui-experimental.cjs`.
 

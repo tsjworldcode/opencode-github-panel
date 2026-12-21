@@ -17,7 +17,7 @@ alwaysApply: true
    # 新功能用 minor / 大版本用 major / 指定版本用 X.Y.Z；--dry-run 只预览；--skip-npm 仅离线调试
    ```
 
-   脚本会校验版本一致、运行 `npx tsgo --noEmit` 与 GUI 类型检查、更新三个版本位置、提交、打 tag、推送、创建并验证 GitHub Release、发布 npm 并校验 npm 最新版本。
-4. **Release notes 至少包含**：变更摘要、安装命令 `opencode plugin add github:tsjworldcode/opencode-github-panel`、升级注意事项（权限/`prefs` store/manifest 变化）、验证结果。
+   脚本会校验版本一致、运行 `npx tsgo --noEmit` 与 GUI 类型检查、更新三处版本位置（并把 README 本地克隆示例的 `--branch vX.Y.Z` 同步到新 tag）、提交、打 tag、推送、创建并验证 GitHub Release、发布 npm 并校验 npm 最新版本。**npm 发布**：账号启用了 Passkey（WebAuthn）2FA，npm CLI 必须 >= 11.15.0（旧版如 10.8.2 直接 `EOTP`）；脚本检测到旧版会自动改用 `npx --yes npm@11.15.0`。发布需在可交互终端运行并用浏览器 Passkey 确认；非交互 shell 只会打印认证 URL 并 `EOTP` 退出，需改在普通终端窗口重跑发布命令。
+4. **Release notes 至少包含**：变更摘要、安装命令 `opencode plugin add @tsjworldcode/opencode-github-panel`（不要写 `github:` git 依赖形式）、升级注意事项（权限/`prefs` store/manifest 变化）、验证结果。
 5. **桌面端插件提醒**：改动 `gui/plugin.toml` 的 `version`/`capabilities`/`entry`/`[[stores]]` 后，OpenCode Desktop 会弹出插件启用确认；需提醒用户点击启用或重新批准。
 6. **提交信息中文**：`<模块>：<动作> <对象> — <做了什么 / 效果>`。

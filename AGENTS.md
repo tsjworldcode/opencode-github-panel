@@ -9,6 +9,8 @@
   node scripts/release.mjs patch --notes <release-notes.md>
   ```
 
+  npm 发布使用 Passkey（WebAuthn）2FA：npm CLI 需 >= 11.15.0（旧版会 `EOTP`，脚本会自动回退到 `npx --yes npm@11.15.0`），并须在可交互终端运行、在浏览器用 Passkey 确认；发布后确认 npm 页面可匿名访问。
+
 - **提交信息**使用中文：`<模块>：<动作> <对象> — <具体做了什么 / 效果>`。
 - **验证**：改动后至少运行 `npx tsgo --noEmit` 与 `npx tsgo --noEmit -p gui/tsconfig.json`；GUI 可见改动需在真实 OpenCode Desktop V2 检查，未能检查时在回复中说明原因。
 - **干净仓库**：测试临时文件、临时仓库不得留在本仓库或其他项目仓库；测试后还原被测试仓库的状态。
