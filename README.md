@@ -149,7 +149,8 @@ one-command install; the local clone remains the offline fallback.
   or opens an authentication URL; confirm it in a browser with the saved npm Passkey and the publish continues
   automatically. If the global npm is older, `scripts/release.mjs` automatically falls back to
   `npx --yes npm@11.15.0`. A non-interactive shell only prints the auth URL and exits with `EOTP`; rerun the publish
-  command from a normal terminal window.
+  command from a normal terminal window. npm 11 may accept the upload asynchronously (`PUT ... 202`, "package is being
+  processed"), so the script polls `npm view` for up to ~8 minutes until `latest` points at the new version.
 - Release notes should include the change summary, install command
   `opencode plugin add @tsjworldcode/opencode-github-panel` (not `github:...`), upgrade notes
   (manifest/store/permission changes) and verification results. Changing `gui/plugin.toml` version/capability triggers

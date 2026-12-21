@@ -14,6 +14,9 @@ const manifestPath = path.join(root, "gui", "plugin.toml")
 const readmePath = path.join(root, "README.md")
 // npm 10.x 对 Passkey 2FA 账号执行 publish 只报 EOTP；npm >= 11.15 才支持在交互终端里走浏览器 WebAuthn 认证。
 const MIN_PUBLISH_NPM = "11.15.0"
+// npm 11 的发布可能是异步处理（PUT 返回 202，提示需要几分钟）；验证 latest 时要轮询等待。
+const NPM_VERIFY_ATTEMPTS = 32
+const NPM_VERIFY_DELAY_MS = 15000
 
 const args = process.argv.slice(2)
 const flagsWithValue = new Set(["--notes", "--title"])
@@ -84,6 +87,31 @@ function resolvePublishNpm() {
   // 旧版 npm 无法完成 Passkey 浏览器认证，回退到 npx 拉取支持 WebAuthn 的新版 npm 发布。
   console.log(`release: 全局 npm ${version || "(未检测到)"} 低于 ${MIN_PUBLISH_NPM}，改用 npx --yes npm@${MIN_PUBLISH_NPM}`)
   return { command: "npx", prefix: ["--yes", `npm@${MIN_PUBLISH_NPM}`], version: `${MIN_PUBLISH_NPM} (npx)` }
+}
+
+async function waitForNpmLatest(npmCmd, prefix, packageName, expected) {
+  let last = ""
+  for (let attempt = 1; attempt <= NPM_VERIFY_ATTEMPTS; attempt++) {
+    try {
+      const output = execFileSync(npmCmd, [...prefix, "view", packageName, "version"], {
+        cwd: root,
+        encoding: "utf8",
+        shell: process.platform === "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim()
+      last = output
+      if (output === expected) return { version: output, attempts: attempt }
+    } catch (error) {
+      last = `(查询失败：${String(error.message).split(/\r?\n/)[0]})`
+    }
+    if (attempt < NPM_VERIFY_ATTEMPTS) {
+      console.log(
+        `release: npm 仍在处理（当前 latest：${last || "(空)"}），${NPM_VERIFY_DELAY_MS / 1000}s 后重试 (${attempt}/${NPM_VERIFY_ATTEMPTS})`,
+      )
+      await new Promise((resolve) => setTimeout(resolve, NPM_VERIFY_DELAY_MS))
+    }
+  }
+  return { version: last, attempts: NPM_VERIFY_ATTEMPTS }
 }
 
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"))
@@ -215,7 +243,6 @@ if (skipNpm) {
 } else {
   const publishNpm = resolvePublishNpm()
   const npmPublishArgs = [...publishNpm.prefix, "publish", "--access", "public"]
-  const npmViewArgs = [...publishNpm.prefix, "view", pkg.name, "version"]
   try {
     // 需在可交互终端运行：npm >= 11.15 会给出认证链接，在浏览器用 Passkey 确认后自动继续发布。
     run(publishNpm.command, npmPublishArgs)
@@ -225,11 +252,11 @@ if (skipNpm) {
     console.error(`  修复后可重跑：${publishNpm.command} ${npmPublishArgs.join(" ")}`)
     throw error
   }
-  const published = execFileSync(publishNpm.command, npmViewArgs, {
-    cwd: root,
-    encoding: "utf8",
-    shell: process.platform === "win32",
-  }).trim()
-  if (published !== next) fail(`npm 最新版本校验失败：期望 ${next}，实际 ${published || "(空)"}`)
-  console.log(`release: npm 发布完成 → ${pkg.name}@${published} (npm ${publishNpm.version})`)
+  // npm 11 的 PUT 可能返回 202（异步处理），需轮询 npm view 直到 latest 切换到新版本。
+  console.log(`release: npm publish 已提交 → ${pkg.name}@${next}，等待 registry 处理并校验 latest…`)
+  const verified = await waitForNpmLatest(publishNpm.command, publishNpm.prefix, pkg.name, next)
+  if (verified.version !== next) {
+    fail(`npm 最新版本校验失败：期望 ${next}，实际 ${verified.version || "(空)"}（已重试 ${verified.attempts} 次）`)
+  }
+  console.log(`release: npm 发布完成 → ${pkg.name}@${verified.version} (npm ${publishNpm.version}，校验 ${verified.attempts} 次)`)
 }
