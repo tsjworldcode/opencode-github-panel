@@ -19,8 +19,9 @@ OpenCode Desktop V2 (2.6.x) no longer loads the legacy Electron `.cjs` GUI bundl
 
 ### Option A — npm package (recommended, one command)
 
-The fork is published on the public npm registry as an **independent scoped package**, separate from the legacy
-upstream `opencode-github-panel@0.2.3`:
+The fork is published on the public npm registry as an **independent scoped package**
+([npm page](https://www.npmjs.com/package/@tsjworldcode/opencode-github-panel)), separate from the legacy upstream
+`opencode-github-panel@0.2.3`:
 
 ```sh
 opencode plugin add @tsjworldcode/opencode-github-panel
@@ -35,15 +36,37 @@ file; Windows: `%USERPROFILE%\.config\opencode\opencode.json`):
 }
 ```
 
-- **Remove any old `"opencode-github-panel"` entry** (legacy npm 0.2.3 or a previous local path) so only the scoped
-  V2 fork loads.
 - This installs from the npm registry, so it is **not** affected by the CLI 2.6.6 Git-dependency bug described in
-  Option C (verified on CLI 2.6.6 in an isolated profile with `@tsjworldcode/opencode-github-panel@0.8.0`:
-  `opencode plugin add` exits 0 and `opencode plugin list` reports `github-panel 0.8.0 @tsjworldcode/opencode-github-panel`).
-- Verify with `opencode plugin list`; restart/reload OpenCode Desktop, approve the plugin prompt
-  (`capabilities = ["server-write"]`, store `prefs`), then use the **Git & GitHub** sidebar entry.
+  Option C (verified on CLI 2.6.6 in isolated profiles with `@tsjworldcode/opencode-github-panel@0.8.0` and `0.8.2`:
+  `opencode plugin add` exits 0 and `opencode plugin list` reports
+  `github-panel 0.8.2 @tsjworldcode/opencode-github-panel`).
+- **Remove old entries** (`"opencode-github-panel"` legacy npm 0.2.3, or a previous local clone path) so only the
+  scoped V2 fork loads. `opencode plugin add` **appends** to `plugins` instead of replacing existing entries, so when
+  switching from a local clone run `opencode plugin remove <old-path>` afterwards (or edit `opencode.json` by hand).
+- Verify with `opencode plugin list` (should list a single `github-panel <version> @tsjworldcode/opencode-github-panel`).
+  OpenCode Desktop hot-reloads plugin config when `opencode.json` changes: approve the **Enable plugin "GitHub Panel
+  (V2 Lite)"** prompt (`capabilities = ["server-write"]`, store `prefs`), then open the **Git** panel in the right
+  sidebar (or the Git & GitHub sidebar entry). No full restart is required when hot reload succeeds; reload the window
+  or restart Desktop if the prompt does not appear.
 - Upgrade later with `opencode plugin add @tsjworldcode/opencode-github-panel` (or `opencode plugin update`), then
   approve the prompt if the version bump triggers it.
+
+#### Switching from a local clone to the npm package
+
+Already have a local clone path (for example `E:/project/opencode-github-panel`) in `plugins`? Replace it with the
+following commands:
+
+```powershell
+opencode plugin add @tsjworldcode/opencode-github-panel
+opencode plugin remove "E:/project/opencode-github-panel"   # use the exact old entry from opencode.json
+opencode plugin list                                        # expect one: github-panel <version> @tsjworldcode/opencode-github-panel
+```
+
+On macOS/Linux use the same commands with your local path (for example
+`~/.config/opencode/local-plugins/opencode-github-panel`). OpenCode Desktop applies the change live: approve the plugin
+prompt once, then click the **Git** tab in the right panel. Verified on Windows + OpenCode Desktop 2.6.6 by switching a
+running profile from a local path to `@tsjworldcode/opencode-github-panel@0.8.2`: config hot reload, the enable prompt,
+and the Git panel loading the current repository all worked without restarting the app.
 
 ### Option B — local install from a release tag (offline / fallback)
 
@@ -104,9 +127,18 @@ clone) instead.
    "plugins": ["@tsjworldcode/opencode-github-panel"]
    ```
 
-   - 从 `plugins` 中移除旧的 `"opencode-github-panel"`（npm 上的 0.2.3 旧版）或旧的本地路径，避免重复加载。
-   - `opencode plugin list` 确认加载的是 `@tsjworldcode/opencode-github-panel`。
-   - 重启/刷新 OpenCode Desktop：首次加载会弹出插件启用提示（申请 `server-write` 能力和 `prefs` 存储），点击启用后侧边栏出现 **Git & GitHub** 入口。
+   - `opencode plugin add` 会向 `plugins` **追加** npm 包，不会自动替换旧条目；请从 `plugins` 中移除旧的 `"opencode-github-panel"`（npm 上的 0.2.3 旧版）或旧的本地路径（可用 `opencode plugin remove <旧路径>`），避免重复加载。
+   - `opencode plugin list` 确认只有一条 `github-panel <版本> @tsjworldcode/opencode-github-panel`。
+   - 修改 `opencode.json` 后 OpenCode Desktop 会自动热重载插件配置（通常无需整机重启）：弹出“启用插件 GitHub Panel (V2 Lite)?”提示时点击**启用**（申请 `server-write` 能力，manifest 含 `prefs` 存储），随后在右侧 **Git** 标签页即可看到面板；若提示没有出现，再刷新窗口或重启 OpenCode Desktop。
+   - **从本地克隆切换到 npm 包**：
+
+     ```powershell
+     opencode plugin add @tsjworldcode/opencode-github-panel
+     opencode plugin remove "E:/project/opencode-github-panel"   # 换成 opencode.json 里原来的旧路径
+     opencode plugin list   # 应只显示 github-panel x.y.z @tsjworldcode/opencode-github-panel
+     ```
+
+     已在 Windows + OpenCode Desktop 2.6.6 实测：运行中的配置从本地路径切到 `@tsjworldcode/opencode-github-panel@0.8.2` 后热重载生效，点击启用提示后右侧 Git 面板正常加载当前仓库，无需重启应用。
 2. **离线/兜底：本地克隆发布 tag**：
 
    ```powershell
