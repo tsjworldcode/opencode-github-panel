@@ -9,29 +9,90 @@ changelog of this fork live at [tsjworldcode/opencode-github-panel](https://gith
 
 ## Quick start — OpenCode Desktop V2
 
-OpenCode Desktop V2 (2.6.4) no longer loads the legacy Electron `.cjs` GUI bundle. This fork keeps the original
-server part and ships a Psychoscript GUI in `gui/` (`gui/plugin.toml`, entry `gui/init.ts`); `./gui-experimental`
-in `package.json` points at that manifest.
+OpenCode Desktop V2 (2.6.x) no longer loads the legacy Electron `.cjs` GUI bundle. This fork keeps the original server part and ships a Psychoscript GUI in `gui/` (`gui/plugin.toml`, entry `gui/init.ts`); `./gui-experimental` in `package.json` points at that manifest.
 
-Requirements: OpenCode Desktop V2, `git`, and for GitHub features `gh` installed and signed in (`gh auth login`).
+**Requirements**
 
-```sh
-# Install from GitHub (recommended)
-opencode plugin add github:tsjworldcode/opencode-github-panel
+- OpenCode Desktop V2.
+- `git`.
+- For GitHub features only: GitHub CLI (`gh`) installed, **on `PATH`**, and signed in (`gh auth login`). The pure Git panel (Changes / History / Branches / Repo) works without `gh`; if `gh` is missing or not on `PATH`, GitHub tabs show a readable error instead of breaking the panel.
+
+### Option A — local install from a release tag (reliable on current CLI)
+
+> **Known CLI issue**: on OpenCode CLI **2.6.6** (Windows), `opencode plugin add github:tsjworldcode/opencode-github-panel` fails at git dependency preparation with `git dep preparation failed` / `Unrecognized flag: --force in command opencode` (the CLI's package-manager step misparses flags; reproduced independently of this repo). Until that CLI bug is fixed, use this local install.
+
+```powershell
+# 1. Clone a release tag into a folder that OpenCode does NOT auto-scan.
+#    Do NOT put it under ~/.config/opencode/plugins/ — auto-loaded folders can register the plugin twice.
+$dir = "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
+New-Item -ItemType Directory -Force -Path (Split-Path $dir) | Out-Null
+git clone --branch v0.7.4 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git $dir
 ```
 
-Or clone the repository and list its local folder in `~/.config/opencode/opencode.json` (Windows:
-`%USERPROFILE%\.config\opencode\opencode.json`):
+macOS / Linux equivalent:
+
+```sh
+git clone --branch v0.7.4 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git \
+  ~/.config/opencode/local-plugins/opencode-github-panel
+```
 
 ```jsonc
+// 2. Edit ~/.config/opencode/opencode.json (or opencode.jsonc if that is your config file).
+//    Windows: %USERPROFILE%\.config\opencode\opencode.json
 {
-  "plugins": ["/path/to/opencode-github-panel"]
+  "plugins": [
+    "C:/Users/<you>/.config/opencode/local-plugins/opencode-github-panel"
+  ]
 }
 ```
 
-The V2 GUI requests `capabilities = ["server-write"]` and one persistent store `prefs`; OpenCode shows an
-approval/enable prompt after the first install or when the plugin updates. V1 users can keep the original upstream
-project. The GitHub Agent tools from the server part remain unchanged and work with the same `github_panel` tools.
+- **Remove any old `"opencode-github-panel"` entry** (for example the legacy npm 0.2.3, or a previous local path) before adding the new absolute path, so only one copy loads.
+- Absolute paths in JSON may use forward slashes on Windows.
+- Do not place the clone in an auto-loaded plugin directory; `local-plugins` is only a normal folder referenced explicitly by path.
+
+```powershell
+# 3. Verify: should show `github-panel local <path>`, and no old 0.2.3 entry
+opencode plugin list
+```
+
+4. Restart or reload OpenCode Desktop. On the first load of a new version OpenCode shows a plugin approval prompt because the GUI requests `capabilities = ["server-write"]` and one persistent store `prefs`; click **Enable / 启用**. The **Git & GitHub** entry then appears in the sidebar and session header.
+5. If GitHub features are needed, make sure `gh` is on `PATH` (e.g. add GitHub CLI's `bin` folder to PATH), run `gh auth login`, then refresh the panel. Pure Git features work even when `gh` is absent.
+6. To upgrade later: `cd` into the local plugin folder and run `git fetch --tags && git checkout vX.Y.Z` (or clone the new tag again), then approve the plugin prompt if it reappears.
+
+### Option B — `opencode plugin add` (when the CLI supports git plugins)
+
+```sh
+opencode plugin add github:tsjworldcode/opencode-github-panel
+```
+
+On CLI 2.6.6 this currently hits the known CLI issue above; fall back to Option A.
+
+### 中文快速安装（推荐，适用于当前 CLI 2.6.6）
+
+1. 把发布 tag 克隆到**不会被自动加载**的目录（不要放在 `%USERPROFILE%\.config\opencode\plugins\`，避免重复注册）：
+
+   ```powershell
+   git clone --branch v0.7.4 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
+   ```
+
+2. 编辑 `%USERPROFILE%\.config\opencode\opencode.json`（若你的配置文件是 `opencode.jsonc` 则编辑该文件）：
+   - 从 `plugins` 数组中**移除旧的** `"opencode-github-panel"`（例如 npm 上的 0.2.3 旧版）；
+   - 加入克隆目录的绝对路径（Windows 可用正斜杠）：
+
+   ```json
+   "plugins": [
+     "C:/Users/<用户名>/.config/opencode/local-plugins/opencode-github-panel"
+   ]
+   ```
+
+3. 验证：`opencode plugin list` 应显示 `github-panel local <路径>`，且不再出现旧版 `0.2.3`。
+4. 重启/刷新 OpenCode Desktop：首次加载会弹出插件启用提示（申请 `server-write` 能力和 `prefs` 存储），点击启用后侧边栏出现 **Git & GitHub** 入口。
+5. **GitHub 功能**还要求 `gh` 已安装、已加入 `PATH` 并执行过 `gh auth login`；若 `gh` 不在 `PATH`，纯 Git 面板仍可正常使用，GitHub 标签页会显示错误提示。
+6. 以后升级：进入本地插件目录执行 `git fetch --tags && git checkout vX.Y.Z`，或重新克隆新 tag，再重启/启用插件。
+
+### Why the legacy install command can fail
+
+`opencode plugin add` on CLI 2.6.6 delegates git/npm dependency installation to a package-manager layer that passes npm flags (`--force`, `--cache`, `--prefer-offline`, …) to an `opencode` command which rejects them, so **any** GitHub plugin install fails with `git dep preparation failed` before our package is even loaded. Option A avoids that path entirely by pointing `plugins` in `opencode.json` at the cloned folder; `opencode plugin list` then reports source `local`.
 
 ## Versioning & releases
 
@@ -268,33 +329,17 @@ run on the server, where the repository is. Install the plugin on both machines:
 If the session's server has no server part, the panel says so instead of running git on the wrong machine.
 Commands outside a session, such as the inbox on Home, use the desktop machine's own server.
 
-## Install
+## Legacy V1 install (upstream project only)
 
-Requirements: OpenCode Desktop 2.2 or later, `git`, and the GitHub CLI signed in (`gh auth login`) on the machine that
-runs the OpenCode server.
+This section is for the original **V1 Electron GUI** from upstream
+[neriousy/opencode-github-panel](https://github.com/neriousy/opencode-github-panel). It is **not** the way to install
+this V2 fork.
 
-Add the plugin to `~/.config/opencode/opencode.jsonc` (on Windows `%USERPROFILE%\.config\opencode\opencode.jsonc`):
-
-```jsonc
-{
-  "plugins": ["opencode-github-panel"]
-}
-```
-
-Restart OpenCode, then open the panel from the side panel's **+** menu (**Git & GitHub**), ⌘⇧G, `/git`, or the branch
-chip in the session header.
-
-### From source
-
-```bash
-git clone https://github.com/neriousy/opencode-github-panel
-cd opencode-github-panel
-bun install
-bun run build      # dist/gui-experimental.cjs
-bun run dev        # rebuild on change; the app reloads the plugin
-```
-
-and list the folder instead of the package name: `"plugins": ["/path/to/opencode-github-panel"]`.
+- OpenCode Desktop **V2** users: follow [Quick start](#quick-start--opencode-desktop-v2) above. On CLI 2.6.6 use
+  **Option A** (local clone from a tag + explicit path in `opencode.json`). Do **not** leave the legacy npm
+  `"opencode-github-panel"` (0.2.3) in `plugins` alongside the V2 fork; remove the old entry so only one plugin loads.
+- V1 users: install upstream `opencode-github-panel` from npm as documented in the upstream README, or clone upstream
+  and run `bun install && bun run build` to produce `dist/gui-experimental.cjs`.
 
 ## Development
 
