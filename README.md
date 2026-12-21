@@ -2,7 +2,7 @@
 
 A Git and GitHub side panel for OpenCode Desktop, in the spirit of GitLens.
 
-**Public OpenCode Desktop V2 fork** — current version **0.8.2** (`package.json` / `gui/plugin.toml`), maintained by
+**Public OpenCode Desktop V2 fork** — current version **0.8.3** (`package.json` / `gui/plugin.toml`), maintained by
 [tsjworldcode](https://github.com/tsjworldcode). Based on the original
 [neriousy/opencode-github-panel](https://github.com/neriousy/opencode-github-panel) (MIT). Releases and the full
 changelog of this fork live at [tsjworldcode/opencode-github-panel](https://github.com/tsjworldcode/opencode-github-panel).
@@ -77,13 +77,13 @@ tag into a folder that OpenCode does **not** auto-scan:
 # 1. Clone a release tag. Do NOT use ~/.config/opencode/plugins/ (auto-loaded folders can register twice).
 $dir = "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
 New-Item -ItemType Directory -Force -Path (Split-Path $dir) | Out-Null
-git clone --branch v0.8.2 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git $dir
+git clone --branch v0.8.3 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git $dir
 ```
 
 macOS / Linux equivalent:
 
 ```sh
-git clone --branch v0.8.2 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git \
+git clone --branch v0.8.3 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git \
   ~/.config/opencode/local-plugins/opencode-github-panel
 ```
 
@@ -142,7 +142,7 @@ clone) instead.
 2. **离线/兜底：本地克隆发布 tag**：
 
    ```powershell
-   git clone --branch v0.8.2 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
+   git clone --branch v0.8.3 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
    ```
 
    不要放进 `%USERPROFILE%\.config\opencode\plugins\`（自动扫描目录会导致重复注册）；在 `opencode.json` 的
