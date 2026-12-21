@@ -20,10 +20,12 @@ let notesArg = null
 let titleArg = null
 let dryRun = false
 let skipChecks = false
+let skipNpm = false
 for (let index = 0; index < args.length; index++) {
   const arg = args[index]
   if (arg === "--dry-run") dryRun = true
   else if (arg === "--skip-checks") skipChecks = true
+  else if (arg === "--skip-npm") skipNpm = true
   else if (arg === "--notes") notesArg = args[++index] ?? null
   else if (arg === "--title") titleArg = args[++index] ?? null
   else if (arg.startsWith("--")) fail(`未知参数：${arg}`)
@@ -49,7 +51,7 @@ function run(command, args) {
   execFileSync(command, args, {
     cwd: root,
     stdio: "inherit",
-    shell: process.platform === "win32" && command === "npx",
+    shell: process.platform === "win32" && (command === "npx" || command === "npm"),
   })
 }
 
@@ -97,7 +99,7 @@ const repo = `${repoMatch[1]}/${repoMatch[2]}`
 if (dryRun) {
   console.log(`release: dry-run ${current} -> ${next} (${tag}) on ${repo}`)
   console.log("  将更新：package.json、gui/plugin.toml、README.md")
-  console.log("  将执行：typecheck → git commit → git tag -a → git push main/tag → gh release create")
+  console.log("  将执行：typecheck → git commit → git tag -a → git push main/tag → gh release create → npm publish" + (skipNpm ? "（已用 --skip-npm 跳过）" : ""))
   process.exit(0)
 }
 
@@ -169,4 +171,23 @@ const info = JSON.parse(
   }),
 )
 if (info.isDraft === true) fail(`Release ${tag} 仍是草稿，请手动检查`)
-console.log(`release: 完成 → ${info.tagName} ${info.url} publishedAt=${info.publishedAt}`)
+console.log(`release: GitHub Release 完成 → ${info.tagName} ${info.url} publishedAt=${info.publishedAt}`)
+
+if (skipNpm) {
+  console.log("release: 已按 --skip-npm 跳过 npm publish")
+} else {
+  try {
+    run("npm", ["publish", "--access", "public"])
+  } catch (error) {
+    console.error(`release: Git tag ${tag} 与 GitHub Release 已完成，但 npm publish 失败。修复登录/2FA 后执行：`)
+    console.error("  npm publish --access public")
+    throw error
+  }
+  const published = execFileSync("npm", ["view", pkg.name, "version"], {
+    cwd: root,
+    encoding: "utf8",
+    shell: process.platform === "win32",
+  }).trim()
+  if (published !== next) fail(`npm 最新版本校验失败：期望 ${next}，实际 ${published || "(空)"}`)
+  console.log(`release: npm 发布完成 → ${pkg.name}@${published}`)
+}

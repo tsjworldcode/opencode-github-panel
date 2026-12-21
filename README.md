@@ -17,27 +17,54 @@ OpenCode Desktop V2 (2.6.x) no longer loads the legacy Electron `.cjs` GUI bundl
 - `git`.
 - For GitHub features only: GitHub CLI (`gh`) installed, **on `PATH`**, and signed in (`gh auth login`). The pure Git panel (Changes / History / Branches / Repo) works without `gh`; if `gh` is missing or not on `PATH`, GitHub tabs show a readable error instead of breaking the panel.
 
-### Option A — local install from a release tag (reliable on current CLI)
+### Option A — npm package (recommended, one command)
 
-> **Known CLI issue**: on OpenCode CLI **2.6.6** (Windows), `opencode plugin add github:tsjworldcode/opencode-github-panel` fails at git dependency preparation with `git dep preparation failed` / `Unrecognized flag: --force in command opencode` (the CLI's package-manager step misparses flags; reproduced independently of this repo). Until that CLI bug is fixed, use this local install.
+The fork is published on the public npm registry as an **independent scoped package**, separate from the legacy
+upstream `opencode-github-panel@0.2.3`:
+
+```sh
+opencode plugin add @tsjworldcode/opencode-github-panel
+```
+
+Or put the package spec directly in `~/.config/opencode/opencode.json` (or `opencode.jsonc` if that is your config
+file; Windows: `%USERPROFILE%\.config\opencode\opencode.json`):
+
+```jsonc
+{
+  "plugins": ["@tsjworldcode/opencode-github-panel"]
+}
+```
+
+- **Remove any old `"opencode-github-panel"` entry** (legacy npm 0.2.3 or a previous local path) so only the scoped
+  V2 fork loads.
+- This installs from the npm registry, so it is **not** affected by the CLI 2.6.6 Git-dependency bug described in
+  Option C (npm-registry plugin adds were verified on CLI 2.6.6 in an isolated profile).
+- Verify with `opencode plugin list`; restart/reload OpenCode Desktop, approve the plugin prompt
+  (`capabilities = ["server-write"]`, store `prefs`), then use the **Git & GitHub** sidebar entry.
+- Upgrade later with `opencode plugin add @tsjworldcode/opencode-github-panel` (or `opencode plugin update`), then
+  approve the prompt if the version bump triggers it.
+
+### Option B — local install from a release tag (offline / fallback)
+
+Use this if you prefer not to use npm (offline/internal network) or want to pin a single release directory. Clone the
+tag into a folder that OpenCode does **not** auto-scan:
 
 ```powershell
-# 1. Clone a release tag into a folder that OpenCode does NOT auto-scan.
-#    Do NOT put it under ~/.config/opencode/plugins/ — auto-loaded folders can register the plugin twice.
+# 1. Clone a release tag. Do NOT use ~/.config/opencode/plugins/ (auto-loaded folders can register twice).
 $dir = "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
 New-Item -ItemType Directory -Force -Path (Split-Path $dir) | Out-Null
-git clone --branch v0.7.4 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git $dir
+git clone --branch v0.8.0 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git $dir
 ```
 
 macOS / Linux equivalent:
 
 ```sh
-git clone --branch v0.7.4 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git \
+git clone --branch v0.8.0 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git \
   ~/.config/opencode/local-plugins/opencode-github-panel
 ```
 
 ```jsonc
-// 2. Edit ~/.config/opencode/opencode.json (or opencode.jsonc if that is your config file).
+// 2. Edit ~/.config/opencode/opencode.json (or opencode.jsonc).
 //    Windows: %USERPROFILE%\.config\opencode\opencode.json
 {
   "plugins": [
@@ -46,66 +73,74 @@ git clone --branch v0.7.4 --depth 1 https://github.com/tsjworldcode/opencode-git
 }
 ```
 
-- **Remove any old `"opencode-github-panel"` entry** (for example the legacy npm 0.2.3, or a previous local path) before adding the new absolute path, so only one copy loads.
+- Remove any old `"opencode-github-panel"` (npm legacy 0.2.3) or previous local path from `plugins`.
 - Absolute paths in JSON may use forward slashes on Windows.
-- Do not place the clone in an auto-loaded plugin directory; `local-plugins` is only a normal folder referenced explicitly by path.
+- Verify with `opencode plugin list` (should show `github-panel local <path>`), then reload Desktop and approve the
+  plugin prompt (`server-write` + `prefs`).
+- Upgrade later: `cd` into the folder and run `git fetch --tags && git checkout vX.Y.Z`.
 
-```powershell
-# 3. Verify: should show `github-panel local <path>`, and no old 0.2.3 entry
-opencode plugin list
-```
-
-4. Restart or reload OpenCode Desktop. On the first load of a new version OpenCode shows a plugin approval prompt because the GUI requests `capabilities = ["server-write"]` and one persistent store `prefs`; click **Enable / 启用**. The **Git & GitHub** entry then appears in the sidebar and session header.
-5. If GitHub features are needed, make sure `gh` is on `PATH` (e.g. add GitHub CLI's `bin` folder to PATH), run `gh auth login`, then refresh the panel. Pure Git features work even when `gh` is absent.
-6. To upgrade later: `cd` into the local plugin folder and run `git fetch --tags && git checkout vX.Y.Z` (or clone the new tag again), then approve the plugin prompt if it reappears.
-
-### Option B — `opencode plugin add` (when the CLI supports git plugins)
+### Option C — `opencode plugin add github:...` (known CLI 2.6.6 issue)
 
 ```sh
 opencode plugin add github:tsjworldcode/opencode-github-panel
 ```
 
-On CLI 2.6.6 this currently hits the known CLI issue above; fall back to Option A.
+On OpenCode CLI 2.6.6 the Git-spec install path currently fails at git dependency preparation (`git dep preparation
+failed` / `Unrecognized flag: --force in command opencode`). Use **Option A** (npm package) or **Option B** (local
+clone) instead.
 
-### 中文快速安装（推荐，适用于当前 CLI 2.6.6）
+### 中文快速安装
 
-1. 把发布 tag 克隆到**不会被自动加载**的目录（不要放在 `%USERPROFILE%\.config\opencode\plugins\`，避免重复注册）：
+1. **推荐：一键 npm 安装**（不依赖 GitHub 依赖准备，绕开 CLI 2.6.6 的 git 插件 bug）：
 
    ```powershell
-   git clone --branch v0.7.4 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
+   opencode plugin add @tsjworldcode/opencode-github-panel
    ```
 
-2. 编辑 `%USERPROFILE%\.config\opencode\opencode.json`（若你的配置文件是 `opencode.jsonc` 则编辑该文件）：
-   - 从 `plugins` 数组中**移除旧的** `"opencode-github-panel"`（例如 npm 上的 0.2.3 旧版）；
-   - 加入克隆目录的绝对路径（Windows 可用正斜杠）：
+   或在 `%USERPROFILE%\.config\opencode\opencode.json`（若使用 `.jsonc` 则编辑该文件）的 `plugins` 中直接写：
 
    ```json
-   "plugins": [
-     "C:/Users/<用户名>/.config/opencode/local-plugins/opencode-github-panel"
-   ]
+   "plugins": ["@tsjworldcode/opencode-github-panel"]
    ```
 
-3. 验证：`opencode plugin list` 应显示 `github-panel local <路径>`，且不再出现旧版 `0.2.3`。
-4. 重启/刷新 OpenCode Desktop：首次加载会弹出插件启用提示（申请 `server-write` 能力和 `prefs` 存储），点击启用后侧边栏出现 **Git & GitHub** 入口。
-5. **GitHub 功能**还要求 `gh` 已安装、已加入 `PATH` 并执行过 `gh auth login`；若 `gh` 不在 `PATH`，纯 Git 面板仍可正常使用，GitHub 标签页会显示错误提示。
-6. 以后升级：进入本地插件目录执行 `git fetch --tags && git checkout vX.Y.Z`，或重新克隆新 tag，再重启/启用插件。
+   - 从 `plugins` 中移除旧的 `"opencode-github-panel"`（npm 上的 0.2.3 旧版）或旧的本地路径，避免重复加载。
+   - `opencode plugin list` 确认加载的是 `@tsjworldcode/opencode-github-panel`。
+   - 重启/刷新 OpenCode Desktop：首次加载会弹出插件启用提示（申请 `server-write` 能力和 `prefs` 存储），点击启用后侧边栏出现 **Git & GitHub** 入口。
+2. **离线/兜底：本地克隆发布 tag**：
 
-### Why the legacy install command can fail
+   ```powershell
+   git clone --branch v0.8.0 --depth 1 https://github.com/tsjworldcode/opencode-github-panel.git "$env:USERPROFILE\.config\opencode\local-plugins\opencode-github-panel"
+   ```
 
-`opencode plugin add` on CLI 2.6.6 delegates git/npm dependency installation to a package-manager layer that passes npm flags (`--force`, `--cache`, `--prefer-offline`, …) to an `opencode` command which rejects them, so **any** GitHub plugin install fails with `git dep preparation failed` before our package is even loaded. Option A avoids that path entirely by pointing `plugins` in `opencode.json` at the cloned folder; `opencode plugin list` then reports source `local`.
+   不要放进 `%USERPROFILE%\.config\opencode\plugins\`（自动扫描目录会导致重复注册）；在 `opencode.json` 的
+   `plugins` 中填该目录绝对路径（Windows 可用正斜杠），`opencode plugin list` 应显示
+   `github-panel local <路径>`。
+3. **GitHub 功能**要求 `gh` 已安装、已加入 `PATH` 并执行过 `gh auth login`；若 `gh` 不在 `PATH`，纯 Git 面板仍可用，GitHub 标签页会显示错误提示。
+4. 后续升级：npm 安装可重新执行 `opencode plugin add @tsjworldcode/opencode-github-panel`（或 `opencode plugin update`）；本地安装进入目录执行 `git fetch --tags && git checkout vX.Y.Z`，然后重启/启用插件。
+
+### Why the `github:` install command can fail on CLI 2.6.6
+
+`opencode plugin add` on CLI 2.6.6 delegates Git/npm dependency installation to a package-manager layer that passes
+npm flags (`--force`, `--cache`, `--prefer-offline`, …) to an `opencode` command which rejects them, so **any GitHub
+git-spec plugin install** fails with `git dep preparation failed` before the package loads. npm registry packages use
+a different install path (verified working on CLI 2.6.6), which is why the scoped npm package is the recommended
+one-command install; the local clone remains the offline fallback.
 
 ## Versioning & releases
 
 - Version lives in `package.json`, `gui/plugin.toml` and the `current version **x.y.z**` line at the top of this
   README. SemVer: features → minor, fixes/docs → patch.
-- Every feature or fix merged to `main` also ships an annotated tag `vX.Y.Z` and a published GitHub Release
-  (see [Releases](https://github.com/tsjworldcode/opencode-github-panel/releases)); pushing a commit alone is not enough.
+- Every feature or fix merged to `main` also ships an annotated tag `vX.Y.Z`, a published GitHub Release
+  (see [Releases](https://github.com/tsjworldcode/opencode-github-panel/releases)) and a published npm version of
+  `@tsjworldcode/opencode-github-panel` on the public registry; pushing a commit alone is not enough.
 - After committing code changes on a clean `main`, one command bumps all three version locations, runs TypeScript
-  checks, commits, pushes the commit and tag, creates the Release and verifies it:
+  checks, commits, pushes the commit and tag, creates the Release, publishes to npm (`npm publish --access public`),
+  and verifies both the Release and `npm view @tsjworldcode/opencode-github-panel version`:
 
   ```sh
   node scripts/release.mjs patch --notes ../release-notes.md
   # minor / major / explicit X.Y.Z also supported; --dry-run previews; --title "..." overrides the release title
+  # --skip-npm skips npm publish for offline testing
   ```
 
   Release notes should include the change summary, install command, upgrade notes (manifest/store/permission changes)

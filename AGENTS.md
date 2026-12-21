@@ -3,7 +3,7 @@
 本仓库是公开的 OpenCode Desktop V2 fork：`tsjworldcode/opencode-github-panel`（上游 `neriousy/opencode-github-panel`，MIT）。
 
 - **规则来源**：`.cursor/rules/*.mdc`。本项目当前始终生效的规则是 `.cursor/rules/10-release-versioning.mdc`；任何代码改动前先读并遵守。
-- **版本发布（硬约束）**：有新功能或修复时，同步更新 `package.json` 与 `gui/plugin.toml` 的 `version`、`README.md` 顶部当前版本，然后打 `vX.Y.Z` tag 并发布 GitHub Release，不能只推送 commit。推荐在提交代码后运行：
+- **版本发布（硬约束）**：有新功能或修复时，同步更新 `package.json` 与 `gui/plugin.toml` 的 `version`、`README.md` 顶部当前版本，然后打 `vX.Y.Z` tag、发布 GitHub Release，并发布 npm 包 `@tsjworldcode/opencode-github-panel`；不能只推送 commit。推荐在提交代码后运行：
 
   ```sh
   node scripts/release.mjs patch --notes <release-notes.md>

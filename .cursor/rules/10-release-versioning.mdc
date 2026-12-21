@@ -9,15 +9,15 @@ alwaysApply: true
 本仓库是公开的 OpenCode Desktop V2 fork（`tsjworldcode/opencode-github-panel`），上游为 `neriousy/opencode-github-panel`（MIT）。
 
 1. **每次功能或修复都要升版本**：同步修改 `package.json` 与 `gui/plugin.toml` 的 `version`（SemVer：新功能 minor，修复/文档/流程 patch），并同步 `README.md` 顶部的 `current version **x.y.z**` 标记。
-2. **不能只推 commit 不推版本**：代码提交到 `main` 后必须打附注 tag `vX.Y.Z` 并推送 tag，再用 `gh release create vX.Y.Z --title ... --notes-file ...` 发布非草稿 GitHub Release；发布后验证 `gh release view vX.Y.Z` 为最新。
-3. **推荐一键发布**（先提交代码改动，保证工作区干净）：
+2. **不能只推 commit 不推版本**：代码提交到 `main` 后必须打附注 tag `vX.Y.Z` 并推送 tag，再用 `gh release create vX.Y.Z --repo tsjworldcode/opencode-github-panel --title ... --notes-file ...` 发布非草稿 GitHub Release，并执行 `npm publish --access public` 发布 npm 包 `@tsjworldcode/opencode-github-panel`；发布后验证 `gh release view` 与 `npm view @tsjworldcode/opencode-github-panel version`。
+3. **推荐一键发布**（先提交代码改动，保证工作区干净且 `npm whoami` 已登录）：
 
    ```sh
    node scripts/release.mjs patch --notes <release-notes.md> [--title "v0.8.0 — 摘要"]
-   # 新功能用 minor / 大版本用 major / 指定版本用 X.Y.Z；--dry-run 只预览
+   # 新功能用 minor / 大版本用 major / 指定版本用 X.Y.Z；--dry-run 只预览；--skip-npm 仅离线调试
    ```
 
-   脚本会校验版本一致、运行 `npx tsgo --noEmit` 与 GUI 类型检查、更新三个版本位置、提交、打 tag、推送、创建并验证 GitHub Release。
+   脚本会校验版本一致、运行 `npx tsgo --noEmit` 与 GUI 类型检查、更新三个版本位置、提交、打 tag、推送、创建并验证 GitHub Release、发布 npm 并校验 npm 最新版本。
 4. **Release notes 至少包含**：变更摘要、安装命令 `opencode plugin add github:tsjworldcode/opencode-github-panel`、升级注意事项（权限/`prefs` store/manifest 变化）、验证结果。
 5. **桌面端插件提醒**：改动 `gui/plugin.toml` 的 `version`/`capabilities`/`entry`/`[[stores]]` 后，OpenCode Desktop 会弹出插件启用确认；需提醒用户点击启用或重新批准。
 6. **提交信息中文**：`<模块>：<动作> <对象> — <做了什么 / 效果>`。

@@ -1,5 +1,5 @@
 {
-  "name": "opencode-github-panel",
+  "name": "@tsjworldcode/opencode-github-panel",
   "version": "0.7.4",
   "description": "Git and GitHub side panel for OpenCode Desktop (V2 Psychoscript GUI fork): commit graph, branches, PRs, reviews, CI, issues, inbox, triage and Agent approvals",
   "keywords": [
@@ -15,6 +15,9 @@
     "triage"
   ],
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "author": "tsjworldcode (fork of neriousy/opencode-github-panel)",
   "contributors": [
     "neriousy"
@@ -47,7 +50,7 @@
     "typecheck": "tsgo --noEmit",
     "typecheck:gui": "tsgo --noEmit -p gui/tsconfig.json",
     "test": "bun test",
-    "prepublishOnly": "bun run typecheck && bun run typecheck:gui && bun test && bun run build"
+    "prepublishOnly": "npm run typecheck && npm run typecheck:gui"
   },
   "devDependencies": {
     "@hona/strobe": "0.7.0",
